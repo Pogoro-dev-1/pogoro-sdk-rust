@@ -1,9 +1,10 @@
 [package]
 name = "pogoro"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
-# The oldest Rust this crate builds with (checked with `cargo +1.70 check`).
-rust-version = "1.70"
+# The oldest Rust a fresh build (newest compatible dependencies) works with:
+# icu_* 2.x, through reqwest's url, need 1.88. CI checks it.
+rust-version = "1.88"
 description = "Rust SDK for Pogoro: run commands on remote CPUs and GPUs with one call"
 license = "Apache-2.0"
 readme = "README.md"
@@ -15,6 +16,16 @@ categories = ["api-bindings", "web-programming::http-client"]
 
 [lib]
 name = "pogoro"
+
+[package.metadata.docs.rs]
+all-features = true
+# `docsrs` is what docs.rs sets; `pogoro_doc_cfg` turns on the nightly-only
+# feature-badge attribute, so `--cfg docsrs` alone still builds on stable.
+rustdoc-args = ["--cfg", "docsrs", "--cfg", "pogoro_doc_cfg"]
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(pogoro_doc_cfg)"] }
 
 [features]
 default = ["blocking", "rustls"]

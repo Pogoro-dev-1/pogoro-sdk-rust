@@ -44,8 +44,14 @@
 //! exponential backoff, `Retry-After` honoured; a job submit, which carries
 //! an idempotency key, also on 500), GPU fallback and setup jobs.
 
-// Docs link to the blocking client; without it those links have no target.
-#![cfg_attr(not(feature = "blocking"), allow(rustdoc::broken_intra_doc_links))]
+#![forbid(unsafe_code)]
+// On docs.rs (nightly), mark each item with the features it needs.
+#![cfg_attr(pogoro_doc_cfg, feature(doc_cfg))]
+// Docs link to both clients; without one, those links have no target.
+#![cfg_attr(
+    not(all(feature = "blocking", feature = "async")),
+    allow(rustdoc::broken_intra_doc_links)
+)]
 // With neither client, only the helpers (specs, parts, builds) are left.
 #![cfg_attr(
     not(any(feature = "blocking", feature = "async")),

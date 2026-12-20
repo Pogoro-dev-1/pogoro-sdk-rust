@@ -29,7 +29,9 @@ fn job_gets(f: &Fake) -> usize {
     f.st()
         .seen
         .iter()
-        .filter(|s| s.method == "GET" && s.path.starts_with("/v1/jobs/j") && !s.path.contains("/logs"))
+        .filter(|s| {
+            s.method == "GET" && s.path.starts_with("/v1/jobs/j") && !s.path.contains("/logs")
+        })
         .count()
 }
 
@@ -51,7 +53,10 @@ fn follow_outlasts_5xx_and_dropped_connections_without_cancelling() {
     let r = f.client.follow("j1", InvokeOptions::default()).unwrap();
     assert!(r.ok());
     assert_eq!(r.output, "out j1\n");
-    assert!(f.st().cancelled.is_empty(), "a passing error must not cancel");
+    assert!(
+        f.st().cancelled.is_empty(),
+        "a passing error must not cancel"
+    );
     assert!(job_gets(&f) >= 12);
 }
 
@@ -78,7 +83,11 @@ fn a_wait_that_runs_out_while_the_job_cannot_be_read_cancels_it() {
 
 #[test]
 fn errors_that_will_not_pass_return_without_cancelling() {
-    for (status, code) in [(401, "unauthorized"), (403, "forbidden"), (404, "not_found")] {
+    for (status, code) in [
+        (401, "unauthorized"),
+        (403, "forbidden"),
+        (404, "not_found"),
+    ] {
         let f = Fake::new();
         f.st().job_gets.push_back(err(status, code, "no"));
         let e = f.client.follow("j1", InvokeOptions::default()).unwrap_err();
@@ -129,7 +138,14 @@ fn run_many_outlasts_passing_errors_on_one_item() {
 
 #[test]
 fn retry_after_is_capped_and_bad_values_are_ignored() {
-    for value in ["1e20", "inf", "NaN", "-5", "99999999999999999999", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+    for value in [
+        "1e20",
+        "inf",
+        "NaN",
+        "-5",
+        "99999999999999999999",
+        "Wed, 21 Oct 2026 07:28:00 GMT",
+    ] {
         let slept: Arc<Mutex<Vec<Duration>>> = Arc::default();
         let s2 = slept.clone();
         let f = Fake::with(move |b| {
@@ -155,7 +171,10 @@ fn retry_after_is_capped_and_bad_values_are_ignored() {
             "{value}: {slept:?}"
         );
         if value == "1e20" || value == "99999999999999999999" {
-            assert!(slept.iter().all(|d| *d == Duration::from_secs(10)), "{slept:?}");
+            assert!(
+                slept.iter().all(|d| *d == Duration::from_secs(10)),
+                "{slept:?}"
+            );
         }
     }
 }
@@ -168,7 +187,10 @@ fn the_coordinator_client_never_follows_a_redirect() {
     f.st().job_gets.push_back(Step::Answer(
         302,
         json!({}),
-        vec![("Location", "https://elsewhere.example/v1/jobs/j1?sig=secret")],
+        vec![(
+            "Location",
+            "https://elsewhere.example/v1/jobs/j1?sig=secret",
+        )],
     ));
     let e = f.client.get("j1").unwrap_err();
     assert_eq!(e.code, "redirect_refused");
@@ -201,7 +223,9 @@ fn the_setup_job_key_is_the_submit_key_plus_setup() {
     assert_eq!(keys, ["order-1:setup", "order-1"]);
     let long = "k".repeat(128);
     let f = Fake::new();
-    f.client.submit(&gpu_spec(0).idempotency_key(&long)).unwrap();
+    f.client
+        .submit(&gpu_spec(0).idempotency_key(&long))
+        .unwrap();
     let k = f.submits()[0].key.clone().unwrap();
     assert!(k.len() <= 128 && k.ends_with(":setup"), "{k}");
     assert!(pogoro::check_idempotency_key(&k).is_ok());
@@ -243,7 +267,8 @@ fn a_failed_gpu_submit_cancels_the_setup_job_it_started() {
             json!({"id": "j1", "status": "queued", "image": "i"}),
             vec![],
         ));
-        s.script.push_back(err(400, "invalid_request", "bad env name"));
+        s.script
+            .push_back(err(400, "invalid_request", "bad env name"));
     }
     let e = f.client.submit(&gpu_spec(0)).unwrap_err();
     assert_eq!(e.code, "invalid_request");

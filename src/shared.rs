@@ -31,9 +31,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -451,7 +451,9 @@ impl<T: Transport> Core<T> {
         key: &str,
     ) -> Result<Job> {
         let mut owned = None;
-        let r = self.submit_attempt(spec, on_estimate, key, &mut owned).await;
+        let r = self
+            .submit_attempt(spec, on_estimate, key, &mut owned)
+            .await;
         if r.is_err() {
             self.give_up_setup(owned).await;
         }
@@ -728,7 +730,11 @@ impl<T: Transport> Core<T> {
                         done: false,
                     };
                     let (id, owned) = self.post_setup(ps, project, key).await?;
-                    let owner = if owned { key.to_string() } else { String::new() };
+                    let owner = if owned {
+                        key.to_string()
+                    } else {
+                        String::new()
+                    };
                     self.lock_setups().insert(
                         slot_key.clone(),
                         Slot::Ready {
@@ -2080,7 +2086,11 @@ fn redirect_refused(status: u16, url: &str, location: Option<String>) -> Error {
 /// signature).
 fn check_presigned_url(url: &str, allow_insecure: bool) -> Result<()> {
     let u = reqwest::Url::parse(url).map_err(|_| {
-        Error::new(0, "decode", "the server gave a storage URL that does not parse")
+        Error::new(
+            0,
+            "decode",
+            "the server gave a storage URL that does not parse",
+        )
     })?;
     let host = u.host_str().unwrap_or("").to_string();
     let loopback = host == "localhost"
@@ -2210,7 +2220,10 @@ mod tests {
         assert_eq!(retry_wait(base, max, 0, Some(1e20)), max);
         assert_eq!(retry_wait(base, max, 0, Some(3.0)), Duration::from_secs(3));
         // A zero cap never panics either.
-        assert_eq!(retry_wait(base, Duration::ZERO, 3, Some(1e20)), Duration::ZERO);
+        assert_eq!(
+            retry_wait(base, Duration::ZERO, 3, Some(1e20)),
+            Duration::ZERO
+        );
     }
 
     #[test]
@@ -2231,9 +2244,15 @@ mod tests {
     fn storage_errors_keep_only_code_and_message() {
         let xml = b"<?xml version=\"1.0\"?><Error><Code>SignatureDoesNotMatch</Code><Message>The signature does not match</Message><AWSAccessKeyId>AKIDEXAMPLE</AWSAccessKeyId><StringToSign>x</StringToSign></Error>";
         let e = storage_error(403, xml);
-        assert_eq!(e.message, "SignatureDoesNotMatch: The signature does not match");
+        assert_eq!(
+            e.message,
+            "SignatureDoesNotMatch: The signature does not match"
+        );
         assert!(!e.to_string().contains("AKID"));
-        assert_eq!(storage_error(500, b"<html>AKID</html>").message, "storage answered 500");
+        assert_eq!(
+            storage_error(500, b"<html>AKID</html>").message,
+            "storage answered 500"
+        );
         assert_eq!(storage_error(500, b"boom").message, "boom");
     }
 

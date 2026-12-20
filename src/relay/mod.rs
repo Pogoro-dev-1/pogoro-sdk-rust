@@ -203,7 +203,10 @@ impl<T: Transport> Core<T> {
             let project = self.files_project(&spec).await?;
             for l in locals {
                 if self
-                    .artifacts_ready_with(&project, &[(l.artifact.as_str(), Some(l.sha256.as_str()))])
+                    .artifacts_ready_with(
+                        &project,
+                        &[(l.artifact.as_str(), Some(l.sha256.as_str()))],
+                    )
                     .await?
                 {
                     continue;

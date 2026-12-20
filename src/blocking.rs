@@ -104,7 +104,10 @@ impl Transport for BlockingHttp {
         use std::io::{Read, Write};
         let hide = req.hide_url();
         let result = (|| {
-            let mut resp = self.build(req).send().map_err(|e| transport_error(e, hide))?;
+            let mut resp = self
+                .build(req)
+                .send()
+                .map_err(|e| transport_error(e, hide))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
             if !(200..300).contains(&status) {

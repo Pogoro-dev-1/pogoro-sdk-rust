@@ -452,6 +452,17 @@ fn prefix_unpacks_in_a_real_shell() {
         eprintln!("skipped: needs python3 and tar");
         return;
     }
+    // The prefix is for the GNU tar of Linux images: bsdtar (macOS, the BSDs)
+    // reads empty input as an empty archive, so the "missing parts" check
+    // below cannot fail there.
+    let bsdtar = std::process::Command::new("tar")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("bsdtar"));
+    if bsdtar {
+        eprintln!("skipped: needs GNU tar (this tar is bsdtar)");
+        return;
+    }
     let t = std::env::temp_dir().join(format!("pgr-gpu-setup-{}", std::process::id()));
     let site = t.join("pkgs/lib/python3.99/site-packages");
     std::fs::create_dir_all(site.join("pgrdemo")).unwrap();

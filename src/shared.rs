@@ -17,15 +17,26 @@
 //! already made instead of making a second one. Other non-GET requests
 //! (artifact create, ...) are retried only on 429, where the server refused
 //! the request. A 429 whose code is `key_limit_reached` or `quota_exceeded` is
-//! a limit, not load, and is never retried.
+//! a limit, not load, and is never retried. A `Retry-After` is honoured up to
+//! `retry_max`; a value that is negative, not a number or out of range is
+//! ignored.
+//!
+//! The coordinator client never follows a redirect (the API key would go
+//! with it): a 3xx is the error `redirect_refused`. Presigned storage URLs
+//! never get the API key, must be https (unless `allow_insecure`, or this
+//! machine), and go through a second HTTP client with an idle timeout
+//! instead of a total one.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use reqwest::header::HeaderMap;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -34,9 +45,9 @@ use sha2::{Digest, Sha256};
 
 use crate::auto::{AutoPlan, JobSizeInfo};
 use crate::client::{
-    check_idempotency_key, fallback_idempotency_key, new_idempotency_key, EstimateHook,
-    InvokeOptions, KeyLimits, LogSink, RunManyOptions, Spend, WaitOptions, DEFAULT_KEY_SCOPES,
-    IDEMPOTENCY_HEADER, REPLAYED_HEADER,
+    check_idempotency_key, derive_idempotency_key, new_idempotency_key, setup_idempotency_key,
+    EstimateHook, InvokeOptions, KeyLimits, LogSink, RunManyOptions, Spend, WaitOptions,
+    DEFAULT_KEY_SCOPES, IDEMPOTENCY_HEADER, REPLAYED_HEADER,
 };
 use crate::cuda_libs::Library;
 use crate::error::{Error, Result, GPU_REQUIRED};
@@ -54,17 +65,41 @@ const KEYED_RETRY_STATUSES: &[u16] = &[429, 500, 502, 503, 504];
 const NO_RETRY_CODES: &[&str] = &["key_limit_reached", "quota_exceeded"];
 /// Part URLs live 15 minutes; a batch signed longer ago than this is signed again.
 const PART_URL_REFRESH: Duration = Duration::from_secs(10 * 60);
+/// An upload to a presigned URL may take the transfer timeout plus one
+/// second per this many bytes.
+const UPLOAD_FLOOR_BYTES_PER_S: u64 = 64 << 10;
+/// How long an item waits for another item's setup job to be submitted
+/// before it submits its own.
+const SETUP_WAIT: Duration = Duration::from_secs(120);
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Where a request goes, which decides the HTTP client and its timeouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// The coordinator: the client's `timeout`, no redirects.
+    Api,
+    /// A presigned GET: no total limit, an idle timeout.
+    Download,
+    /// A presigned PUT, with its whole-request limit.
+    Upload(Duration),
+}
 
 /// One HTTP request, as the transport sends it.
 pub(crate) struct Request {
     pub method: Method,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: Option<Vec<u8>>,
+    /// Cheap to clone, so a retry or a part is not another copy.
+    pub body: Option<Bytes>,
+    pub kind: Kind,
+}
+
+impl Request {
     /// Keep the URL out of an error message (a presigned URL carries a signature).
-    pub hide_url: bool,
+    pub fn hide_url(&self) -> bool {
+        self.kind != Kind::Api
+    }
 }
 
 /// One HTTP answer, read to the end.
@@ -79,9 +114,17 @@ pub(crate) struct Response {
 pub(crate) trait Transport: Send + Sync {
     fn send(&self, req: Request) -> BoxFuture<'_, std::result::Result<Response, String>>;
     fn sleep(&self, d: Duration) -> BoxFuture<'_, ()>;
-    /// Run blocking work (a relay stream's socket I/O): inline for the
-    /// blocking client, on tokio's blocking pool for the async one.
-    #[cfg(feature = "relay")]
+    /// Send a presigned GET and write a 2xx body to `path` as it arrives (a
+    /// new file); the answer (its body empty on a 2xx, else the error body)
+    /// and the bytes written.
+    fn download_to<'a>(
+        &'a self,
+        req: Request,
+        path: &'a Path,
+    ) -> BoxFuture<'a, std::result::Result<(Response, u64), String>>;
+    /// Run blocking work (file reads and hashing, a relay stream's socket
+    /// I/O): inline for the blocking client, on tokio's blocking pool for the
+    /// async one.
     fn blocking<R: Send + 'static>(
         &self,
         f: Box<dyn FnOnce() -> R + Send + 'static>,
@@ -115,6 +158,71 @@ pub(crate) struct Core<T> {
     pub retry_base: Duration,
     pub retry_max: Duration,
     pub gpu_enabled: bool,
+    pub allow_insecure: bool,
+    pub transfer_timeout: Duration,
+    pub print_estimates: bool,
+    #[cfg_attr(not(feature = "relay"), allow(dead_code))]
+    pub relay_wait: Option<Duration>,
+    /// Setup jobs this client started, by project and package set, so items
+    /// of one batch (or calls on one client) share one.
+    pub setups: Mutex<HashMap<String, Slot>>,
+}
+
+/// A setup job of [`Core::setups`].
+#[derive(Debug, Clone)]
+pub(crate) enum Slot {
+    /// Being submitted by another call: wait for it.
+    Pending,
+    Ready {
+        id: String,
+        /// The submit key of the call that started it.
+        owner: String,
+        /// Another call's job waits on it too, so it is never cancelled.
+        shared: bool,
+    },
+}
+
+/// A GPU job's body, its setup job's id ("" when none) and whether this call
+/// started that setup job (not a replay, not another call's).
+pub(crate) struct Ready {
+    body: Map<String, Value>,
+    setup: String,
+    owned: bool,
+}
+
+/// Removes a [`Slot::Pending`] that never became ready (an error, or a
+/// dropped future), so no other call waits on it.
+struct PendingSlot<'a> {
+    map: &'a Mutex<HashMap<String, Slot>>,
+    key: String,
+    done: bool,
+}
+
+impl Drop for PendingSlot<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut m = self.map.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(m.get(&self.key), Some(Slot::Pending)) {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Lets other futures of the same task run once (a batch's async workers
+/// share one task).
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
 }
 
 /// What [`Core::follow`] collects while it waits.
@@ -155,7 +263,7 @@ impl<T: Transport> Core<T> {
         } else {
             RETRY_STATUSES
         };
-        let data = body.map(|b| serde_json::to_vec(b).expect("json value serializes"));
+        let data = body.map(|b| Bytes::from(serde_json::to_vec(b).expect("json value serializes")));
         let mut attempt: u32 = 0;
         loop {
             let mut headers = vec![
@@ -173,7 +281,7 @@ impl<T: Transport> Core<T> {
                 url: url.clone(),
                 headers,
                 body: data.clone(),
-                hide_url: false,
+                kind: Kind::Api,
             };
             let (err, retryable, retry_after) = match self.http.send(req).await {
                 Ok(resp) => {
@@ -189,6 +297,9 @@ impl<T: Transport> Core<T> {
                         .and_then(parse_retry_after);
                     let replayed = read_header(REPLAYED_HEADER)
                         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+                    if (300..400).contains(&status) {
+                        return Err(redirect_refused(status, &url, read_header("Location")));
+                    }
                     if (200..300).contains(&status) {
                         if resp.body.is_empty() {
                             return Ok((Value::Null, replayed));
@@ -216,15 +327,7 @@ impl<T: Transport> Core<T> {
             if !retryable || attempt >= self.max_retries {
                 return Err(err);
             }
-            let factor = 2f64.powi(attempt as i32);
-            let delay = self
-                .retry_max
-                .as_secs_f64()
-                .min(self.retry_base.as_secs_f64() * factor);
-            let wait = match retry_after {
-                Some(ra) => delay.max(ra),
-                None => delay * jitter(),
-            };
+            let wait = retry_wait(self.retry_base, self.retry_max, attempt, retry_after);
             event!(
                 warn,
                 method = %method,
@@ -232,10 +335,10 @@ impl<T: Transport> Core<T> {
                 status = err.status,
                 code = %err.code,
                 attempt = attempt + 1,
-                delay_ms = (wait * 1000.0) as u64,
+                delay_ms = wait.as_millis() as u64,
                 "retrying a request"
             );
-            self.http.sleep(Duration::from_secs_f64(wait)).await;
+            self.http.sleep(wait).await;
             attempt += 1;
         }
     }
@@ -250,26 +353,44 @@ impl<T: Transport> Core<T> {
         method: Method,
         url: &str,
         headers: Vec<(String, String)>,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
     ) -> Result<Vec<u8>> {
-        let req = Request {
-            method,
-            url: url.to_string(),
-            headers,
-            body,
-            hide_url: true,
-        };
+        let req = self.presigned(method, url, headers, body)?;
         let resp = self
             .http
             .send(req)
             .await
             .map_err(|e| Error::new(0, "connection", e))?;
         if !(200..300).contains(&resp.status) {
-            let b = &resp.body;
-            let snippet = String::from_utf8_lossy(&b[..b.len().min(200)]).into_owned();
-            return Err(Error::new(resp.status, "storage", snippet));
+            return Err(storage_error(resp.status, &resp.body));
         }
         Ok(resp.body)
+    }
+
+    /// A request to a presigned storage URL, checked: https, or plain http to
+    /// this machine (or with `allow_insecure`). Never with the API key.
+    fn presigned(
+        &self,
+        method: Method,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Bytes>,
+    ) -> Result<Request> {
+        check_presigned_url(url, self.allow_insecure)?;
+        let kind = match &body {
+            Some(b) => Kind::Upload(
+                self.transfer_timeout
+                    + Duration::from_secs(b.len() as u64 / UPLOAD_FLOOR_BYTES_PER_S),
+            ),
+            None => Kind::Download,
+        };
+        Ok(Request {
+            method,
+            url: url.to_string(),
+            headers,
+            body,
+            kind,
+        })
     }
 
     // -- jobs --------------------------------------------------------------
@@ -321,14 +442,34 @@ impl<T: Transport> Core<T> {
         self.submit_keyed(spec, on_estimate, &key).await
     }
 
+    /// Submit `spec` with `key`; a setup job this call started is cancelled
+    /// if the submit fails.
     async fn submit_keyed(
         &self,
         spec: &JobSpec,
         on_estimate: Option<EstimateHook<'_>>,
         key: &str,
     ) -> Result<Job> {
+        let mut owned = None;
+        let r = self.submit_attempt(spec, on_estimate, key, &mut owned).await;
+        if r.is_err() {
+            self.give_up_setup(owned).await;
+        }
+        r
+    }
+
+    /// One try of a submit. `owned` gets the id of a setup job this call
+    /// started (not a replay, not another call's), for the caller to cancel
+    /// when it gives up: a caller that tries again keeps it.
+    async fn submit_attempt(
+        &self,
+        spec: &JobSpec,
+        on_estimate: Option<EstimateHook<'_>>,
+        key: &str,
+        owned: &mut Option<String>,
+    ) -> Result<Job> {
         let fut = async {
-            let job = self.submit_inner(spec, on_estimate, key).await?;
+            let job = self.submit_inner(spec, on_estimate, key, owned).await?;
             event!(
                 info,
                 job_id = %job.id,
@@ -346,6 +487,7 @@ impl<T: Transport> Core<T> {
         spec: &JobSpec,
         on_estimate: Option<EstimateHook<'_>>,
         key: &str,
+        owned: &mut Option<String>,
     ) -> Result<Job> {
         let mode = spec.gpu_mode(self.gpu_enabled)?;
         let libs = spec.cuda_libs();
@@ -355,7 +497,11 @@ impl<T: Transport> Core<T> {
             let go = match on_estimate {
                 Some(hook) => hook(&plan),
                 None => {
-                    eprintln!("{}", plan.describe());
+                    if self.print_estimates {
+                        eprintln!("{}", plan.describe());
+                    } else {
+                        event!(info, estimate = %plan.describe(), "an auto job's pick");
+                    }
                     true
                 }
             };
@@ -375,8 +521,15 @@ impl<T: Transport> Core<T> {
                     .await;
             }
             let ready = self
-                .with_packages(plan.body, spec.package_list(), &libs, spec.runtime_image())
+                .with_packages(
+                    plan.body,
+                    spec.package_list(),
+                    &libs,
+                    spec.runtime_image(),
+                    key,
+                )
                 .await?;
+            own(owned, &ready);
             if mode == Some(GpuMode::Auto) {
                 return self
                     .submit_or_fall_back(
@@ -386,10 +539,13 @@ impl<T: Transport> Core<T> {
                             Ok(spec.auto_plan(&info, Some(GpuMode::Cpu))?.body)
                         },
                         key,
+                        owned,
                     )
                     .await;
             }
-            return self.post_job(ready.0, ready.1, key, String::new()).await;
+            return self
+                .post_job(ready.body, ready.setup, key, String::new())
+                .await;
         }
         // CPUs with the CUDA fallback: refused for a library that needs a GPU.
         let on_cpus = |info: &JobSizeInfo| {
@@ -401,9 +557,12 @@ impl<T: Transport> Core<T> {
                 let info = self.job_size().await?;
                 if spec.gpu_possible(&info) {
                     let gpu = self
-                        .ready(&spec.with_mode(Some(GpuMode::Gpu)), &libs)
+                        .ready(&spec.with_mode(Some(GpuMode::Gpu)), &libs, key)
                         .await?;
-                    return self.submit_or_fall_back(gpu, || on_cpus(&info), key).await;
+                    own(owned, &gpu);
+                    return self
+                        .submit_or_fall_back(gpu, || on_cpus(&info), key, owned)
+                        .await;
                 }
                 let why = format!("no GPU fits this job{}", spec.why_no_gpu(&info));
                 event!(info, reason = %why, "running on CPUs with the CUDA fallback");
@@ -421,23 +580,20 @@ impl<T: Transport> Core<T> {
                     .await
             }
             other => {
-                let (body, setup) = self.ready(&spec.with_mode(other), &libs).await?;
-                self.post_job(body, setup, key, String::new()).await
+                let r = self.ready(&spec.with_mode(other), &libs, key).await?;
+                own(owned, &r);
+                self.post_job(r.body, r.setup, key, String::new()).await
             }
         }
     }
 
-    /// The body of `spec` (its mode resolved) and the id of the setup job that
-    /// installs a GPU job's packages ("" when none is needed).
-    async fn ready(
-        &self,
-        spec: &JobSpec,
-        libs: &[Library],
-    ) -> Result<(Map<String, Value>, String)> {
+    /// The body of `spec` (its mode resolved) and the setup job that
+    /// installs a GPU job's packages (none when none is needed).
+    async fn ready(&self, spec: &JobSpec, libs: &[Library], key: &str) -> Result<Ready> {
         let mut bare = spec.without_packages();
         let mut body = submit_body(&bare)?;
         if !is_gpu(&body) {
-            return Ok((submit_body(spec)?, String::new()));
+            return Ok(Ready::plain(submit_body(spec)?));
         }
         // The cuda runtime has no Python: a GPU job that needs packages and
         // names no runtime or image uses the pytorch one.
@@ -452,20 +608,23 @@ impl<T: Transport> Core<T> {
                 body = submit_body(&bare)?;
             }
         }
-        self.with_packages(body, spec.package_list(), libs, bare.runtime_image())
+        self.with_packages(body, spec.package_list(), libs, bare.runtime_image(), key)
             .await
     }
 
-    /// A GPU job's body with its packages ready, and the id of the setup job
-    /// that installs them ("" when they were installed before, or none are
-    /// needed). See [`crate::gpu_setup`].
+    /// A GPU job's body with its packages ready, and the setup job that
+    /// installs them (none when they were installed before, or none are
+    /// needed). See [`crate::gpu_setup`]. The setup job is sent with the key
+    /// `{key}:setup`, so a retry of this submit finds the same one, and items
+    /// of one batch that need the same packages share one.
     async fn with_packages(
         &self,
         body: Map<String, Value>,
         packages: &[String],
         libs: &[Library],
         known_image: bool,
-    ) -> Result<(Map<String, Value>, String)> {
+        key: &str,
+    ) -> Result<Ready> {
         let image = body
             .get("image")
             .and_then(Value::as_str)
@@ -473,7 +632,7 @@ impl<T: Transport> Core<T> {
             .to_string();
         let arch = body.get("arch").and_then(Value::as_str);
         let Some(ps) = gpu_setup::package_set(&image, packages, libs, known_image, arch) else {
-            return Ok((body, String::new()));
+            return Ok(Ready::plain(body));
         };
         if image == runtime("cuda")?.image {
             return Err(Error::new(
@@ -486,29 +645,168 @@ impl<T: Transport> Core<T> {
             ));
         }
         let project = self.project_of(&body).await?;
-        let mut setup = String::new();
-        if self.artifacts_ready(&project, &ps.artifacts()).await? {
+        let names = ps.artifacts();
+        let wanted: Vec<(&str, Option<&str>)> = names.iter().map(|n| (n.as_str(), None)).collect();
+        if self.artifacts_ready_with(&project, &wanted).await? {
             event!(
                 info,
                 packages = ps.packages.len(),
                 "the GPU job's packages were installed before"
             );
-        } else {
-            let job = gpu_setup::setup_job(&ps, &project)?;
-            setup = self
-                .post_job(job, String::new(), &new_idempotency_key(), String::new())
-                .await?
-                .id;
-            event!(
-                info,
-                setup_job = %setup,
-                packages = ps.packages.len(),
-                "started a setup job that installs the GPU job's packages"
-            );
+            let body = gpu_setup::add_packages(&body, &ps, &project, None)?;
+            return Ok(Ready::plain(body));
         }
-        let after = (!setup.is_empty()).then_some(setup.as_str());
-        let body = gpu_setup::add_packages(&body, &ps, &project, after)?;
-        Ok((body, setup))
+        let (setup, owned) = self.setup_for(&ps, &project, key).await?;
+        let body = gpu_setup::add_packages(&body, &ps, &project, Some(&setup))?;
+        Ok(Ready { body, setup, owned })
+    }
+
+    fn lock_setups(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
+        self.setups.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The setup job for `ps`: one this client already started and that has
+    /// not ended (shared, so never cancelled by its starter), else a new one.
+    /// The id, and whether this call (its key) started it.
+    async fn setup_for(
+        &self,
+        ps: &gpu_setup::PackageSet,
+        project: &str,
+        key: &str,
+    ) -> Result<(String, bool)> {
+        enum Step {
+            Claim,
+            Wait,
+            Reuse(String, String),
+            Alone,
+        }
+        let slot_key = format!("{project}/{}", ps.key());
+        let since = Instant::now();
+        loop {
+            let step = {
+                let mut m = self.lock_setups();
+                match m.get(&slot_key) {
+                    None => {
+                        m.insert(slot_key.clone(), Slot::Pending);
+                        Step::Claim
+                    }
+                    Some(Slot::Pending) if since.elapsed() < SETUP_WAIT => Step::Wait,
+                    Some(Slot::Pending) => Step::Alone,
+                    Some(Slot::Ready { id, owner, .. }) => Step::Reuse(id.clone(), owner.clone()),
+                }
+            };
+            match step {
+                Step::Wait => {
+                    self.http.sleep(Duration::from_millis(50)).await;
+                    YieldOnce(false).await;
+                }
+                Step::Reuse(id, owner) => {
+                    // A read that fails is taken as alive: the job named in
+                    // `after` then decides.
+                    let alive = self.get(&id).await.map(|j| !j.done()).unwrap_or(true);
+                    if alive {
+                        let ours = !owner.is_empty() && owner == key;
+                        if !ours {
+                            if let Some(Slot::Ready { shared, .. }) =
+                                self.lock_setups().get_mut(&slot_key)
+                            {
+                                *shared = true;
+                            }
+                        }
+                        event!(info, setup_job = %id, "using the setup job already started for these packages");
+                        return Ok((id, ours));
+                    }
+                    let mut m = self.lock_setups();
+                    if matches!(m.get(&slot_key), Some(Slot::Ready { id: i, .. }) if *i == id) {
+                        m.remove(&slot_key);
+                    }
+                }
+                Step::Claim => {
+                    let mut pending = PendingSlot {
+                        map: &self.setups,
+                        key: slot_key.clone(),
+                        done: false,
+                    };
+                    let (id, owned) = self.post_setup(ps, project, key).await?;
+                    let owner = if owned { key.to_string() } else { String::new() };
+                    self.lock_setups().insert(
+                        slot_key.clone(),
+                        Slot::Ready {
+                            id: id.clone(),
+                            owner,
+                            shared: false,
+                        },
+                    );
+                    pending.done = true;
+                    return Ok((id, owned));
+                }
+                Step::Alone => return self.post_setup(ps, project, key).await,
+            }
+        }
+    }
+
+    /// Submit the setup job with `{key}:setup`. A replay of a setup job that
+    /// has ended (cancelled when an earlier call with this key gave up, or
+    /// failed) is no use, so the next key (`{key}:setup2`, ...) is tried.
+    async fn post_setup(
+        &self,
+        ps: &gpu_setup::PackageSet,
+        project: &str,
+        key: &str,
+    ) -> Result<(String, bool)> {
+        let job = gpu_setup::setup_job(ps, project)?;
+        let mut n = 1;
+        loop {
+            let k = if n == 1 {
+                setup_idempotency_key(key)
+            } else {
+                derive_idempotency_key(key, &format!(":setup{n}"))
+            };
+            let j = self
+                .post_job(job.clone(), String::new(), &k, String::new())
+                .await?;
+            if !j.replayed {
+                event!(
+                    info,
+                    setup_job = %j.id,
+                    packages = ps.packages.len(),
+                    "started a setup job that installs the GPU job's packages"
+                );
+                return Ok((j.id, true));
+            }
+            let alive = self.get(&j.id).await.map(|s| !s.done()).unwrap_or(true);
+            if alive || n >= 4 {
+                return Ok((j.id, false));
+            }
+            n += 1;
+        }
+    }
+
+    /// The caller gives up on a submit: cancel the setup job it started,
+    /// unless another call's job waits on it too.
+    async fn give_up_setup(&self, id: Option<String>) {
+        let Some(id) = id.filter(|i| !i.is_empty()) else {
+            return;
+        };
+        let cancel = {
+            let mut m = self.lock_setups();
+            let slot = m
+                .iter()
+                .find(|(_, s)| matches!(s, Slot::Ready { id: i, .. } if *i == id))
+                .map(|(k, s)| (k.clone(), matches!(s, Slot::Ready { shared: true, .. })));
+            match slot {
+                Some((_, true)) => false,
+                Some((k, false)) => {
+                    m.remove(&k);
+                    true
+                }
+                None => true,
+            }
+        };
+        if cancel {
+            event!(info, setup_job = %id, "cancelling the setup job of a submit that failed");
+            self.cancel_quietly(&id).await;
+        }
     }
 
     /// The body's `project_id`, else your account's default project.
@@ -519,21 +817,41 @@ impl<T: Transport> Core<T> {
         }
     }
 
-    /// Whether every named artifact exists in the project and its file was
-    /// written (a job's output is listed from the moment the job starts).
-    pub(crate) async fn artifacts_ready(&self, project_id: &str, names: &[String]) -> Result<bool> {
-        let mut found = HashMap::new();
-        for a in self.list_artifacts().await? {
+    /// Whether every named artifact (`v1`) exists in the project and its
+    /// file was written (a job's output is listed from the moment the job
+    /// starts). With a SHA-256 (hex) for a name, an artifact the list gives
+    /// another digest for is not ready (a different file under that name),
+    /// and one it gives this digest for is ready without a read.
+    pub(crate) async fn artifacts_ready_with(
+        &self,
+        project_id: &str,
+        names: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        let mut found: HashMap<String, (String, Option<String>)> = HashMap::new();
+        for v in self.artifact_values().await? {
+            let Some(a) = artifact_from(&v) else { continue };
             let version = a.version.as_deref().unwrap_or("v1");
             let project = a.project_id.as_deref().unwrap_or(project_id);
             if version == "v1" && project == project_id {
-                found.insert(a.name, a.id);
+                let digest = v
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_ascii_lowercase);
+                found.insert(a.name, (a.id, digest));
             }
         }
-        for n in names {
-            let Some(id) = found.get(n) else {
+        for (n, sha) in names {
+            let Some((id, listed)) = found.get(*n) else {
                 return Ok(false);
             };
+            if let (Some(sha), Some(listed)) = (sha, listed) {
+                if *listed != format!("sha256:{}", sha.to_ascii_lowercase()) {
+                    event!(warn, artifact = %n, "a stored artifact has another digest; sending the file again");
+                    return Ok(false);
+                }
+                continue;
+            }
             let path = format!("/artifacts/{}/get", enc(id));
             let Some(url) = self
                 .request(Method::GET, &path, None)
@@ -571,26 +889,27 @@ impl<T: Transport> Core<T> {
         Ok(job)
     }
 
-    /// Submit a GPU job (body, setup job id); if the coordinator refuses it for
-    /// a GPU reason (no GPU hosts, account not verified for GPUs), cancel its
-    /// setup job and submit the CPU fallback instead. A refused submit started
-    /// nothing, so this never runs a job twice. The CPU job is a different
-    /// body, so it is sent with its own key (see [`fallback_idempotency_key`]).
+    /// Submit a GPU job; if the coordinator refuses it for a GPU reason (no
+    /// GPU hosts, account not verified for GPUs), cancel the setup job this
+    /// call started and submit the CPU fallback instead, with the same key: a
+    /// refused submit stores nothing, so the key is free. When the GPU submit
+    /// answers `idempotency_key_reused`, the key may name this job's CPU
+    /// fallback from an earlier try, so the CPU body is sent with it too;
+    /// if that is refused as well, the first error is returned.
     async fn submit_or_fall_back(
         &self,
-        gpu: (Map<String, Value>, String),
+        gpu: Ready,
         cpu_body: impl FnOnce() -> Result<Map<String, Value>>,
         key: &str,
+        owned: &mut Option<String>,
     ) -> Result<Job> {
-        let (body, setup) = gpu;
-        match self.post_job(body, setup.clone(), key, String::new()).await {
-            Err(e) if gpu_refused(&e) => {
-                if !setup.is_empty() {
-                    event!(info, setup_job = %setup, "cancelling the setup job of a refused GPU job");
-                    self.cancel_quietly(&setup).await;
-                }
+        match self.post_job(gpu.body, gpu.setup, key, String::new()).await {
+            Err(e) if gpu_refused(&e) || e.idempotency_key_reused() => {
+                let reused = e.idempotency_key_reused();
+                self.give_up_setup(owned.take()).await;
                 let body = match cpu_body() {
                     Ok(b) => b,
+                    Err(_) if reused => return Err(e),
                     Err(r) if r.code == GPU_REQUIRED => {
                         let mut err = Error::new(
                             0,
@@ -602,10 +921,16 @@ impl<T: Transport> Core<T> {
                     }
                     Err(r) => return Err(r),
                 };
-                let why = format!("the GPU job was refused ({})", e.message);
+                let why = if reused {
+                    "this idempotency key already names the CPU fallback of this job".to_string()
+                } else {
+                    format!("the GPU job was refused ({})", e.message)
+                };
                 event!(info, reason = %why, "running on CPUs with the CUDA fallback");
-                self.post_job(body, String::new(), &fallback_idempotency_key(key), why)
-                    .await
+                match self.post_job(body, String::new(), key, why).await {
+                    Err(again) if again.idempotency_key_reused() => Err(e),
+                    other => other,
+                }
             }
             other => other,
         }
@@ -666,7 +991,10 @@ impl<T: Transport> Core<T> {
         let job = match waited {
             Ok(j) => j,
             Err(e) => {
-                if e.code != "budget_exceeded" {
+                // Only a wait that ran out cancels the job (a job over its
+                // cost limit was cancelled already). An error reading the job
+                // (401, 403, 404, ...) leaves it as it is.
+                if e.code == "wait_timeout" {
                     self.cancel_quietly(job_id).await;
                 }
                 return Err(e);
@@ -742,7 +1070,10 @@ impl<T: Transport> Core<T> {
     }
 
     /// Poll until the job is terminal, calling `on_poll` and, for
-    /// [`Core::follow`], reading the logs after each read.
+    /// [`Core::follow`], reading the logs after each read. A read that fails
+    /// for a passing reason (a connection error, 429, 5xx: past the request's
+    /// own retries) is tried again, with backoff, until the deadline; any
+    /// other error is returned at once.
     async fn wait_loop<F: FnMut(&Job) + ?Sized>(
         &self,
         job_id: &str,
@@ -754,7 +1085,35 @@ impl<T: Transport> Core<T> {
         let deadline = Instant::now() + opts.timeout;
         let mut poll = opts.poll;
         loop {
-            let job = self.get(job_id).await?;
+            let job = match self.get(job_id).await {
+                Ok(j) => j,
+                Err(e) if transient(&e) => {
+                    event!(
+                        warn,
+                        job_id = %job_id,
+                        status = e.status,
+                        code = %e.code,
+                        "reading the job failed; trying again"
+                    );
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let mut t = Error::new(
+                            0,
+                            "wait_timeout",
+                            format!(
+                                "job {job_id}: the wait ran out while the job could not be read ({e})"
+                            ),
+                        );
+                        t.details.insert("job_id".into(), json!(job_id));
+                        t.details.insert("last_error".into(), json!(e.to_string()));
+                        return Err(t);
+                    }
+                    self.http.sleep(poll.min(deadline - now)).await;
+                    poll = opts.max_poll.min(poll.mul_f64(opts.backoff));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             on_poll(&job);
             if let Some(d) = drain.as_deref_mut() {
                 self.drain(job_id, d).await;
@@ -789,11 +1148,13 @@ impl<T: Transport> Core<T> {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(Error::new(
+                let mut t = Error::new(
                     0,
                     "wait_timeout",
                     format!("job {job_id} still {}", job.status),
-                ));
+                );
+                t.details.insert("job_id".into(), json!(job_id));
+                return Err(t);
             }
             self.http.sleep(poll.min(deadline - now)).await;
             poll = opts.max_poll.min(poll.mul_f64(opts.backoff));
@@ -899,15 +1260,23 @@ impl<T: Transport> Core<T> {
             None => new_idempotency_key(),
         };
         let mut delay = Duration::from_secs(1);
+        // A submit that keeps failing for a passing reason (past its own
+        // retries) is tried again, with the same key, for as long as the job
+        // could wait.
+        let until = Instant::now() + opts.timeout;
+        // The setup job this item started: kept across tries, cancelled if
+        // the item gives up.
+        let mut owned = None;
         let job = loop {
             if batch.lock().stop.is_some() {
+                self.give_up_setup(owned).await;
                 return Ok(None);
             }
             let hook = opts
                 .on_estimate
                 .as_ref()
                 .map(|f| Box::new(move |p: &AutoPlan| f(i, p)) as EstimateHook<'_>);
-            match self.submit_keyed(spec, hook, &key).await {
+            match self.submit_attempt(spec, hook, &key, &mut owned).await {
                 Ok(job) => break job,
                 // A slot frees when one of ours ends.
                 Err(e) if e.key_limit() == Some("concurrent_jobs") => {
@@ -919,7 +1288,21 @@ impl<T: Transport> Core<T> {
                     self.http.sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_secs(30));
                 }
-                Err(e) => return Err(e),
+                Err(e) if transient(&e) && Instant::now() + delay < until => {
+                    event!(
+                        warn,
+                        status = e.status,
+                        code = %e.code,
+                        delay_ms = delay.as_millis() as u64,
+                        "a submit failed; trying again with the same key"
+                    );
+                    self.http.sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+                Err(e) => {
+                    self.give_up_setup(owned).await;
+                    return Err(e);
+                }
             }
         };
         batch.lock().live.insert(job.id.clone());
@@ -1044,13 +1427,21 @@ impl<T: Transport> Core<T> {
     }
 
     pub async fn list_artifacts(&self) -> Result<Vec<Artifact>> {
+        Ok(self
+            .artifact_values()
+            .await?
+            .iter()
+            .filter_map(artifact_from)
+            .collect())
+    }
+
+    /// `GET /v1/artifacts` as it came.
+    async fn artifact_values(&self) -> Result<Vec<Value>> {
         let v = self.request(Method::GET, "/artifacts", None).await?;
-        let arr = v
-            .get("artifacts")
+        Ok(v.get("artifacts")
             .and_then(|a| a.as_array())
             .cloned()
-            .unwrap_or_default();
-        Ok(arr.iter().filter_map(artifact_from).collect())
+            .unwrap_or_default())
     }
 
     pub async fn find_artifact(
@@ -1071,7 +1462,7 @@ impl<T: Transport> Core<T> {
         project_id: &str,
         name: &str,
         version: &str,
-        data: &[u8],
+        data: Bytes,
     ) -> Result<String> {
         let created = self.create_artifact(project_id, name, version).await?;
         self.put_artifact(&created, data).await
@@ -1090,7 +1481,7 @@ impl<T: Transport> Core<T> {
 
     /// Send the bytes of an artifact made by [`Core::create_artifact`] and
     /// complete it; its id.
-    pub(crate) async fn put_artifact(&self, created: &Value, data: &[u8]) -> Result<String> {
+    pub(crate) async fn put_artifact(&self, created: &Value, data: Bytes) -> Result<String> {
         let id = created
             .get("id")
             .map(value_str)
@@ -1105,7 +1496,7 @@ impl<T: Transport> Core<T> {
             .unwrap_or(0);
         if upload::wanted(above, data.len() as u64) {
             event!(info, artifact = %id, bytes = data.len(), "uploading in parts");
-            self.upload_parts(&id, data).await?;
+            self.upload_parts(&id, &data).await?;
         } else {
             // Presigned URLs carry their own authorization: never send the API token there.
             let mut headers = vec![];
@@ -1116,10 +1507,10 @@ impl<T: Transport> Core<T> {
                     }
                 }
             }
-            self.raw(Method::PUT, put_url, headers, Some(data.to_vec()))
+            self.raw(Method::PUT, put_url, headers, Some(data.clone()))
                 .await?;
         }
-        let digest = format!("sha256:{}", hex(&Sha256::digest(data)));
+        let digest = format!("sha256:{}", hex(&Sha256::digest(&data)));
         let done = json!({"digest": digest, "size_bytes": data.len()});
         self.request(
             Method::POST,
@@ -1141,7 +1532,7 @@ impl<T: Transport> Core<T> {
     /// a time with exactly the returned headers, then complete with every
     /// part's checksum and ETag. A failed part PUT is tried twice more, each
     /// time with a fresh URL; any failure aborts the upload.
-    async fn upload_parts(&self, id: &str, data: &[u8]) -> Result<()> {
+    async fn upload_parts(&self, id: &str, data: &Bytes) -> Result<()> {
         let size = data.len() as u64;
         let start = self
             .multipart(id, json!({"action": "start", "size_bytes": size}))
@@ -1177,7 +1568,7 @@ impl<T: Transport> Core<T> {
         &self,
         id: &str,
         upload_id: &str,
-        data: &[u8],
+        data: &Bytes,
         part_size: u64,
         part_count: u64,
     ) -> Result<()> {
@@ -1200,9 +1591,9 @@ impl<T: Transport> Core<T> {
                     signed.extend(rest);
                     signed_at = Instant::now();
                 }
-                let part = &data[upload::part_range(size, part_size, k)];
+                let part = data.slice(upload::part_range(size, part_size, k));
                 let etag = self
-                    .put_part(id, upload_id, size, k, &sums[i], &signed[i], part)
+                    .put_part(id, upload_id, size, k, &sums[i], &signed[i], &part)
                     .await?;
                 done.push(json!({"number": k, "sha256": sums[i], "etag": etag}));
             }
@@ -1273,7 +1664,7 @@ impl<T: Transport> Core<T> {
         n: u64,
         sum: &str,
         signed: &(String, Vec<(String, String)>),
-        part: &[u8],
+        part: &Bytes,
     ) -> Result<String> {
         let mut target = signed.clone();
         let mut last = None;
@@ -1318,7 +1709,7 @@ impl<T: Transport> Core<T> {
     async fn put_one(
         &self,
         signed: &(String, Vec<(String, String)>),
-        part: &[u8],
+        part: &Bytes,
     ) -> Result<String> {
         let mut headers = Vec::with_capacity(signed.1.len());
         for (k, v) in &signed.1 {
@@ -1334,22 +1725,14 @@ impl<T: Transport> Core<T> {
             }
             headers.push((k.clone(), v.clone()));
         }
-        let req = Request {
-            method: Method::PUT,
-            url: signed.0.clone(),
-            headers,
-            body: Some(part.to_vec()),
-            hide_url: true,
-        };
+        let req = self.presigned(Method::PUT, &signed.0, headers, Some(part.clone()))?;
         let resp = self
             .http
             .send(req)
             .await
             .map_err(|e| Error::new(0, "connection", e))?;
         if !(200..300).contains(&resp.status) {
-            let b = &resp.body;
-            let snippet = String::from_utf8_lossy(&b[..b.len().min(200)]).into_owned();
-            return Err(Error::new(resp.status, "storage", snippet));
+            return Err(storage_error(resp.status, &resp.body));
         }
         match resp.headers.get("etag").and_then(|v| v.to_str().ok()) {
             Some(etag) if !etag.is_empty() => Ok(etag.to_string()),
@@ -1365,13 +1748,65 @@ impl<T: Transport> Core<T> {
     }
 
     pub async fn download_artifact(&self, artifact_id: &str) -> Result<Vec<u8>> {
+        let url = self.artifact_url(artifact_id).await?;
+        self.raw(Method::GET, &url, vec![], None).await
+    }
+
+    /// The presigned URL an artifact's file is read from.
+    async fn artifact_url(&self, artifact_id: &str) -> Result<String> {
         let path = format!("/artifacts/{}/get", enc(artifact_id));
         let v = self.request(Method::GET, &path, None).await?;
-        let url = v
-            .get("url")
+        v.get("url")
             .and_then(|u| u.as_str())
-            .ok_or_else(|| Error::new(0, "decode", "missing url"))?;
-        self.raw(Method::GET, url, vec![], None).await
+            .map(str::to_string)
+            .ok_or_else(|| Error::new(0, "decode", "missing url"))
+    }
+
+    /// Write an artifact's file to `path` as it arrives, without holding it in
+    /// memory: first to a `.part` file next to it, renamed to `path` once
+    /// complete (and removed on failure). The bytes written.
+    pub async fn download_artifact_to(&self, artifact_id: &str, path: &Path) -> Result<u64> {
+        let url = self.artifact_url(artifact_id).await?;
+        let req = self.presigned(Method::GET, &url, vec![], None)?;
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        if name.is_empty() {
+            return Err(Error::new(
+                0,
+                "invalid_request",
+                format!("download to {}: name a file", path.display()),
+            ));
+        }
+        name.push(format!(".{}.part", std::process::id()));
+        let tmp = path.with_file_name(name);
+        let io = |e: std::io::Error| {
+            Error::new(
+                0,
+                "invalid_request",
+                format!("download to {}: {e}", path.display()),
+            )
+        };
+        let got = self.http.download_to(req, &tmp).await;
+        let (resp, n) = match got {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::new(0, "connection", e));
+            }
+        };
+        if !(200..300).contains(&resp.status) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(storage_error(resp.status, &resp.body));
+        }
+        let (from, to) = (tmp.clone(), path.to_path_buf());
+        let moved = self
+            .http
+            .blocking(Box::new(move || std::fs::rename(&from, &to)))
+            .await;
+        if let Err(e) = moved {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io(e));
+        }
+        Ok(n)
     }
 
     // -- programs ------------------------------------------------------------
@@ -1403,14 +1838,15 @@ impl<T: Transport> Core<T> {
             None => self.default_project_id().await?,
         };
         let artifact = crate::linux::artifact_name(data);
+        let sha = hex(&Sha256::digest(data));
         if self
-            .artifacts_ready(&project, std::slice::from_ref(&artifact))
+            .artifacts_ready_with(&project, &[(artifact.as_str(), Some(sha.as_str()))])
             .await?
         {
             event!(info, artifact = %artifact, "the program was uploaded before");
         } else {
             event!(info, artifact = %artifact, bytes = data.len(), "uploading the program");
-            self.upload_artifact(&project, &artifact, "v1", data)
+            self.upload_artifact(&project, &artifact, "v1", Bytes::copy_from_slice(data))
                 .await?;
         }
         let (argv, input) = crate::linux::job_command(file_name, &artifact, args, data);
@@ -1578,6 +2014,112 @@ fn refuse_cpu(libs: &[Library]) -> Result<()> {
     Err(e)
 }
 
+impl Ready {
+    /// A body with no setup job.
+    fn plain(body: Map<String, Value>) -> Ready {
+        Ready {
+            body,
+            setup: String::new(),
+            owned: false,
+        }
+    }
+}
+
+/// Note the setup job `r` names if this call started it.
+fn own(owned: &mut Option<String>, r: &Ready) {
+    if r.owned && !r.setup.is_empty() {
+        *owned = Some(r.setup.clone());
+    }
+}
+
+/// An error that may pass if the same request is made again a little later:
+/// a connection error, 429 (not a limit) or 5xx.
+fn transient(e: &Error) -> bool {
+    e.code == "connection"
+        || (e.status == 429 && !NO_RETRY_CODES.contains(&e.code.as_str()))
+        || e.status >= 500
+}
+
+/// How long to wait before retry `attempt` (from 0): `retry_base` doubling,
+/// capped at `retry_max`, with jitter; a `Retry-After` raises it, up to
+/// `retry_max`.
+fn retry_wait(base: Duration, max: Duration, attempt: u32, retry_after: Option<f64>) -> Duration {
+    let cap = max.as_secs_f64();
+    let delay = cap.min(base.as_secs_f64() * 2f64.powi(attempt.min(62) as i32));
+    let wait = match retry_after {
+        Some(ra) => delay.max(ra).min(cap),
+        None => delay * jitter(),
+    };
+    Duration::try_from_secs_f64(wait).unwrap_or(max).min(max)
+}
+
+/// The error for a 3xx from the coordinator: never followed, since the API
+/// key would go with it. Names only the target's host.
+fn redirect_refused(status: u16, url: &str, location: Option<String>) -> Error {
+    let host = location
+        .and_then(|l| {
+            reqwest::Url::parse(url)
+                .ok()
+                .and_then(|base| base.join(&l).ok())
+        })
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "an unknown place".into());
+    let mut e = Error::new(
+        status,
+        "redirect_refused",
+        format!(
+            "the server answered {status}, a redirect to {host}; the client does not follow redirects, so your API key is never sent elsewhere. Set the server URL to where it should go"
+        ),
+    );
+    e.details.insert("host".into(), json!(host));
+    e
+}
+
+/// A presigned URL must be https; plain http only to this machine or with
+/// `allow_insecure`. The error names the host, never the URL (it carries a
+/// signature).
+fn check_presigned_url(url: &str, allow_insecure: bool) -> Result<()> {
+    let u = reqwest::Url::parse(url).map_err(|_| {
+        Error::new(0, "decode", "the server gave a storage URL that does not parse")
+    })?;
+    let host = u.host_str().unwrap_or("").to_string();
+    let loopback = host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match u.scheme() {
+        "https" => Ok(()),
+        "http" if loopback || allow_insecure => Ok(()),
+        s => Err(Error::new(
+            0,
+            "insecure_url",
+            format!("the server gave a storage URL on {host} over {s}, not https; refused (allow_insecure allows it for test servers)"),
+        )),
+    }
+}
+
+/// The error for a storage answer that is not 2xx. Only the `<Code>` and
+/// `<Message>` of an S3-style XML body are kept: such a body can also name
+/// the access key and the string that was signed.
+fn storage_error(status: u16, body: &[u8]) -> Error {
+    let text = String::from_utf8_lossy(&body[..body.len().min(4096)]);
+    let tag = |t: &str| {
+        let open = format!("<{t}>");
+        let start = text.find(&open)? + open.len();
+        let end = text[start..].find(&format!("</{t}>"))? + start;
+        Some(text[start..end].chars().take(200).collect::<String>())
+    };
+    let message = match (tag("Code"), tag("Message")) {
+        (Some(c), Some(m)) => format!("{c}: {m}"),
+        (Some(c), None) => c,
+        _ if text.contains('<') => format!("storage answered {status}"),
+        _ => text.chars().take(200).collect(),
+    };
+    Error::new(status, "storage", message)
+}
+
 /// Whether a refused GPU submit can run on the CUDA fallback instead.
 fn gpu_refused(e: &Error) -> bool {
     (e.status == 403 && e.code == "identity_required")
@@ -1599,12 +2141,14 @@ pub(crate) fn value_str(v: &Value) -> String {
     }
 }
 
+/// `Retry-After` in seconds; None for a value that is negative, not a
+/// number, infinite or an HTTP date (the delay form is all the coordinator
+/// sends).
 fn parse_retry_after(s: &str) -> Option<f64> {
     s.trim()
         .parse::<f64>()
         .ok()
-        .filter(|x| x.is_finite())
-        .map(|x| x.max(0.0))
+        .filter(|x| x.is_finite() && *x >= 0.0)
 }
 
 /// A factor in [0.5, 1.0) for retry jitter; not cryptographic.
@@ -1644,8 +2188,63 @@ mod tests {
     #[test]
     fn retry_after_parsing() {
         assert_eq!(parse_retry_after("0"), Some(0.0));
-        assert_eq!(parse_retry_after("-3"), Some(0.0));
+        assert_eq!(parse_retry_after(" 2.5 "), Some(2.5));
+        assert_eq!(parse_retry_after("-3"), None);
         assert_eq!(parse_retry_after("soon"), None);
+        assert_eq!(parse_retry_after("NaN"), None);
+        assert_eq!(parse_retry_after("inf"), None);
+        assert_eq!(parse_retry_after("-inf"), None);
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("1e20"), Some(1e20));
+    }
+
+    #[test]
+    fn retry_waits_stay_within_retry_max() {
+        let (base, max) = (Duration::from_millis(500), Duration::from_secs(10));
+        for ra in [None, Some(0.0), Some(3.0), Some(1e20), Some(f64::MAX)] {
+            for attempt in [0, 1, 5, 63, u32::MAX] {
+                let w = retry_wait(base, max, attempt, ra);
+                assert!(w <= max, "{ra:?} {attempt}: {w:?}");
+            }
+        }
+        assert_eq!(retry_wait(base, max, 0, Some(1e20)), max);
+        assert_eq!(retry_wait(base, max, 0, Some(3.0)), Duration::from_secs(3));
+        // A zero cap never panics either.
+        assert_eq!(retry_wait(base, Duration::ZERO, 3, Some(1e20)), Duration::ZERO);
+    }
+
+    #[test]
+    fn presigned_urls_must_be_https() {
+        assert!(check_presigned_url("https://store.example/a?X-Amz-Signature=s", false).is_ok());
+        assert!(check_presigned_url("http://127.0.0.1:9/a", false).is_ok());
+        assert!(check_presigned_url("http://[::1]:9/a", false).is_ok());
+        assert!(check_presigned_url("http://localhost/a", false).is_ok());
+        let e = check_presigned_url("http://store.example/a?X-Amz-Signature=secret", false)
+            .unwrap_err();
+        assert_eq!(e.code, "insecure_url");
+        assert!(!e.message.contains("secret"));
+        assert!(check_presigned_url("http://store.example/a", true).is_ok());
+        assert!(check_presigned_url("ftp://store.example/a", true).is_err());
+    }
+
+    #[test]
+    fn storage_errors_keep_only_code_and_message() {
+        let xml = b"<?xml version=\"1.0\"?><Error><Code>SignatureDoesNotMatch</Code><Message>The signature does not match</Message><AWSAccessKeyId>AKIDEXAMPLE</AWSAccessKeyId><StringToSign>x</StringToSign></Error>";
+        let e = storage_error(403, xml);
+        assert_eq!(e.message, "SignatureDoesNotMatch: The signature does not match");
+        assert!(!e.to_string().contains("AKID"));
+        assert_eq!(storage_error(500, b"<html>AKID</html>").message, "storage answered 500");
+        assert_eq!(storage_error(500, b"boom").message, "boom");
+    }
+
+    #[test]
+    fn transient_errors() {
+        assert!(transient(&Error::new(0, "connection", "reset")));
+        assert!(transient(&Error::new(503, "unavailable", "")));
+        assert!(transient(&Error::new(429, "rate_limited", "")));
+        assert!(!transient(&Error::new(429, "quota_exceeded", "")));
+        assert!(!transient(&Error::new(404, "not_found", "")));
+        assert!(!transient(&Error::new(0, "decode", "")));
     }
 
     #[test]

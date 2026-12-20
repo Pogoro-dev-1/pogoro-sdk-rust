@@ -14,35 +14,111 @@ use serde_json::{Map, Value};
 
 use crate::auto::{AutoPlan, JobSizeInfo};
 use crate::client::{
-    with_tls, ClientBuilder, EstimateHook, InvokeOptions, KeyLimits, RunManyOptions, Sleeper,
-    Spend, WaitOptions, USER_AGENT,
+    transfer_redirects, with_tls, ClientBuilder, EstimateHook, InvokeOptions, KeyLimits,
+    RunManyOptions, Sleeper, Spend, WaitOptions, TRANSFER_CONNECT_TIMEOUT, USER_AGENT,
 };
 use crate::error::{Error, Result};
 use crate::models::{Artifact, Invocation, Job, LogChunk, LogPage};
 use crate::runtimes::JobSpec;
 use crate::shared::{
-    take_page, transport_error, Batch, BoxFuture, Core, Request, Response, Transport,
+    take_page, transport_error, Batch, BoxFuture, Core, Kind, Request, Response, Transport,
 };
 
-/// reqwest's async client and tokio's timer.
+/// reqwest's async clients and tokio's timer.
 pub(crate) struct AsyncHttp {
+    /// The coordinator: a total timeout, no redirects.
     http: reqwest::Client,
+    /// Presigned GETs: an idle (read) timeout, no total one.
+    download: reqwest::Client,
+    /// Presigned PUTs: each request's own limit. (reqwest's read timeout
+    /// also runs while a body is sent, so uploads cannot use it.)
+    upload: reqwest::Client,
     /// A test's sleep function, called in place of tokio's.
     sleep: Option<Sleeper>,
 }
 
+impl AsyncHttp {
+    fn build(&self, req: Request) -> reqwest::RequestBuilder {
+        let mut b = match req.kind {
+            Kind::Api => self.http.request(req.method, &req.url),
+            Kind::Download => self.download.request(req.method, &req.url),
+            Kind::Upload(d) => self.upload.request(req.method, &req.url).timeout(d),
+        };
+        for (k, v) in req.headers {
+            b = b.header(k, v);
+        }
+        if let Some(body) = req.body {
+            b = b.body(body);
+        }
+        b
+    }
+}
+
 impl Transport for AsyncHttp {
+    fn download_to<'a>(
+        &'a self,
+        req: Request,
+        path: &'a Path,
+    ) -> BoxFuture<'a, std::result::Result<(Response, u64), String>> {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt;
+            let hide = req.hide_url();
+            let mut resp = self
+                .build(req)
+                .send()
+                .await
+                .map_err(|e| transport_error(e, hide))?;
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            if !(200..300).contains(&status) {
+                let mut body = Vec::new();
+                while let Ok(Some(c)) = resp.chunk().await {
+                    body.extend_from_slice(&c);
+                    if body.len() >= 64 << 10 {
+                        break;
+                    }
+                }
+                return Ok((
+                    Response {
+                        status,
+                        headers,
+                        body,
+                    },
+                    0,
+                ));
+            }
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .await
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut n = 0u64;
+            while let Some(c) = resp.chunk().await.map_err(|e| transport_error(e, hide))? {
+                file.write_all(&c).await.map_err(|e| e.to_string())?;
+                n += c.len() as u64;
+            }
+            file.flush().await.map_err(|e| e.to_string())?;
+            file.sync_all().await.map_err(|e| e.to_string())?;
+            Ok((
+                Response {
+                    status,
+                    headers,
+                    body: vec![],
+                },
+                n,
+            ))
+        })
+    }
+
     fn send(&self, req: Request) -> BoxFuture<'_, std::result::Result<Response, String>> {
         Box::pin(async move {
-            let hide = req.hide_url;
-            let mut b = self.http.request(req.method, &req.url);
-            for (k, v) in req.headers {
-                b = b.header(k, v);
-            }
-            if let Some(body) = req.body {
-                b = b.body(body);
-            }
-            let resp = b.send().await.map_err(|e| transport_error(e, hide))?;
+            let hide = req.hide_url();
+            let resp = self
+                .build(req)
+                .send()
+                .await
+                .map_err(|e| transport_error(e, hide))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
             let body = resp.bytes().await.map_err(|e| transport_error(e, hide))?;
@@ -64,7 +140,6 @@ impl Transport for AsyncHttp {
         }
     }
 
-    #[cfg(feature = "relay")]
     fn blocking<R: Send + 'static>(
         &self,
         f: Box<dyn FnOnce() -> R + Send + 'static>,
@@ -74,7 +149,7 @@ impl Transport for AsyncHttp {
                 Ok(v) => v,
                 Err(e) => match e.try_into_panic() {
                     Ok(panic) => std::panic::resume_unwind(panic),
-                    Err(e) => panic!("pogoro: blocking relay task ended: {e}"),
+                    Err(e) => panic!("pogoro: blocking task ended: {e}"),
                 },
             }
         })
@@ -117,13 +192,33 @@ impl Transport for AsyncHttp {
 impl ClientBuilder {
     /// An [`AsyncClient`]. Its calls need a tokio runtime with the timer on.
     pub fn build_async(self) -> Result<AsyncClient> {
+        let config = |e: reqwest::Error| Error::new(0, "config", e.to_string());
         let http = with_tls!(reqwest::Client::builder())
             .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
             .build()
-            .map_err(|e| Error::new(0, "config", e.to_string()))?;
+            .map_err(config)?;
+        let download = with_tls!(reqwest::Client::builder())
+            .read_timeout(self.transfer_timeout)
+            .connect_timeout(TRANSFER_CONNECT_TIMEOUT)
+            .redirect(transfer_redirects())
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(config)?;
+        let upload = with_tls!(reqwest::Client::builder())
+            .connect_timeout(TRANSFER_CONNECT_TIMEOUT)
+            .redirect(transfer_redirects())
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(config)?;
         let sleep = self.sleep.clone();
-        let core = self.core(AsyncHttp { http, sleep })?;
+        let core = self.core(AsyncHttp {
+            http,
+            download,
+            upload,
+            sleep,
+        })?;
         Ok(AsyncClient {
             inner: Arc::new(core),
         })
@@ -484,6 +579,7 @@ impl AsyncClient {
         version: &str,
         data: &[u8],
     ) -> Result<String> {
+        let data = bytes::Bytes::copy_from_slice(data);
         self.inner
             .upload_artifact(project_id, name, version, data)
             .await
@@ -492,6 +588,17 @@ impl AsyncClient {
     /// The bytes of an artifact, fetched through its presigned GET URL.
     pub async fn download_artifact(&self, artifact_id: &str) -> Result<Vec<u8>> {
         self.inner.download_artifact(artifact_id).await
+    }
+
+    /// See [`crate::Client::download_artifact_to`]: streams to `path`.
+    pub async fn download_artifact_to(
+        &self,
+        artifact_id: &str,
+        path: impl AsRef<Path>,
+    ) -> Result<u64> {
+        self.inner
+            .download_artifact_to(artifact_id, path.as_ref())
+            .await
     }
 }
 

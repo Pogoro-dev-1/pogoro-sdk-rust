@@ -243,21 +243,23 @@ impl<T: Transport> Core<T> {
                     ),
                 ));
             }
-            let meta = std::fs::metadata(&f.local).map_err(|e| {
-                Error::new(
-                    0,
-                    "invalid_request",
-                    format!("upload {}: {e}", f.local.display()),
-                )
-            })?;
-            if !meta.is_file() {
-                return Err(Error::new(
-                    0,
-                    "invalid_request",
-                    format!("upload {}: not a regular file", f.local.display()),
-                ));
-            }
-            let (size, sha256) = file_digest(&f.local).map_err(|e| {
+            // Reading and hashing the file blocks: off the async runtime's
+            // threads for the async client.
+            let local = f.local.clone();
+            let digest = self
+                .http
+                .blocking(Box::new(move || {
+                    let meta = std::fs::metadata(&local)?;
+                    if !meta.is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "not a regular file",
+                        ));
+                    }
+                    file_digest(&local)
+                }))
+                .await;
+            let (size, sha256) = digest.map_err(|e| {
                 Error::new(
                     0,
                     "invalid_request",
@@ -312,6 +314,23 @@ impl<T: Transport> Core<T> {
         self.submit_via_store(spec, &locals, stored).await
     }
 
+    /// A local file's bytes, read off the async runtime's threads.
+    pub(crate) async fn read_file(&self, path: &std::path::Path) -> Result<bytes::Bytes> {
+        let p = path.to_path_buf();
+        let data = self
+            .http
+            .blocking(Box::new(move || std::fs::read(&p)))
+            .await
+            .map_err(|e| {
+                Error::new(
+                    0,
+                    "invalid_request",
+                    format!("upload {}: {e}", path.display()),
+                )
+            })?;
+        Ok(bytes::Bytes::from(data))
+    }
+
     /// The project the files' artifacts go in: the spec's, else the default.
     pub(crate) async fn files_project(&self, spec: &JobSpec) -> Result<String> {
         match spec.field_value("project_id").filter(|p| !p.is_null()) {
@@ -333,17 +352,11 @@ impl<T: Transport> Core<T> {
         let project = self.files_project(spec).await?;
         for l in locals {
             if !self
-                .artifacts_ready(&project, std::slice::from_ref(&l.artifact))
+                .artifacts_ready_with(&project, &[(l.artifact.as_str(), Some(l.sha256.as_str()))])
                 .await?
             {
-                let data = std::fs::read(&l.local).map_err(|e| {
-                    Error::new(
-                        0,
-                        "invalid_request",
-                        format!("upload {}: {e}", l.local.display()),
-                    )
-                })?;
-                self.upload_artifact(&project, &l.artifact, "v1", &data)
+                let data = self.read_file(&l.local).await?;
+                self.upload_artifact(&project, &l.artifact, "v1", data)
                     .await?;
             }
             inputs.push(input_entry(l));

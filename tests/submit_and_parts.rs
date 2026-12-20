@@ -7,10 +7,7 @@ mod common;
 
 use common::{err, Fake, Step};
 use pogoro::parts::{part_from, share_bounds, share_of};
-use pogoro::{
-    fallback_idempotency_key, mark_parts, reads_parts, Gpu, InvokeOptions, Job, JobSpec,
-    RunManyOptions,
-};
+use pogoro::{mark_parts, reads_parts, Gpu, InvokeOptions, Job, JobSpec, RunManyOptions};
 use serde_json::{json, Value};
 
 const JOB: &str = r#"{"id": "j1", "status": "queued", "image": "img", "cpu": 1, "ram_mb": 2048}"#;
@@ -169,7 +166,7 @@ fn other_posts_carry_no_key() {
 }
 
 #[test]
-fn cpu_fallback_after_a_refused_gpu_submit_uses_another_key() {
+fn cpu_fallback_after_a_refused_gpu_submit_uses_the_same_key() {
     let f = Fake::new();
     f.st().gpu = true;
     f.st().script.push_back(err(422, "invalid", "no gpu hosts"));
@@ -182,14 +179,70 @@ fn cpu_fallback_after_a_refused_gpu_submit_uses_another_key() {
         )
         .unwrap();
     let subs = f.submits();
-    assert_eq!(keys(&f), ["order-7", "order-7:cpu"]);
+    // A refused submit stores nothing, so the key is free for the CPU job.
+    assert_eq!(keys(&f), ["order-7", "order-7"]);
     assert!(subs[0].body.get("class").is_some());
     assert!(subs[1].body.get("class").is_none());
     assert!(!j.fallback.is_empty());
 }
 
 #[test]
+fn a_reused_key_on_the_gpu_body_tries_the_cpu_body_with_it() {
+    // An earlier try with this key fell back to CPUs and stored the CPU body:
+    // the GPU body is "reused", the CPU body is the stored job (a replay).
+    let f = Fake::new();
+    f.st().gpu = true;
+    f.st().script.push_back(err(
+        422,
+        "idempotency_key_reused",
+        "the key names another job",
+    ));
+    f.st().script.push_back(Step::Answer(
+        201,
+        job(),
+        vec![("Idempotent-Replayed", "true")],
+    ));
+    let j = f
+        .client
+        .submit(
+            &JobSpec::shell("python train.py")
+                .gpu_enabled(true)
+                .idempotency_key("order-8"),
+        )
+        .unwrap();
+    assert_eq!(keys(&f), ["order-8", "order-8"]);
+    assert!(f.submits()[1].body.get("class").is_none());
+    assert!(j.replayed);
+    assert!(!j.fallback.is_empty());
+}
+
+#[test]
+fn a_key_reused_on_both_bodies_returns_the_first_error() {
+    let f = Fake::new();
+    f.st().gpu = true;
+    for _ in 0..2 {
+        f.st().script.push_back(err(
+            422,
+            "idempotency_key_reused",
+            "the key names another job",
+        ));
+    }
+    let e = f
+        .client
+        .submit(
+            &JobSpec::shell("python train.py")
+                .gpu_enabled(true)
+                .idempotency_key("order-9"),
+        )
+        .unwrap_err();
+    assert!(e.idempotency_key_reused());
+    assert_eq!(keys(&f), ["order-9", "order-9"]);
+}
+
+#[test]
+#[allow(deprecated)]
 fn fallback_key_stays_within_limits() {
+    use pogoro::fallback_idempotency_key;
     assert_eq!(fallback_idempotency_key("a"), "a:cpu");
     let long = fallback_idempotency_key(&"k".repeat(128));
     assert!(long.len() <= 128);

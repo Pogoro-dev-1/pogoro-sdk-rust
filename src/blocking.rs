@@ -14,13 +14,15 @@ use serde_json::{Map, Value};
 
 use crate::auto::{AutoPlan, JobSizeInfo};
 use crate::client::{
-    with_tls, ClientBuilder, EstimateHook, InvokeOptions, KeyLimits, RunManyOptions, Sleeper,
-    Spend, WaitOptions, USER_AGENT,
+    transfer_redirects, with_tls, ClientBuilder, EstimateHook, InvokeOptions, KeyLimits,
+    RunManyOptions, Sleeper, Spend, WaitOptions, TRANSFER_CONNECT_TIMEOUT, USER_AGENT,
 };
 use crate::error::{Error, Result};
 use crate::models::{Artifact, Invocation, Job, LogChunk, LogPage};
 use crate::runtimes::JobSpec;
-use crate::shared::{take_page, transport_error, BoxFuture, Core, Request, Response, Transport};
+use crate::shared::{
+    take_page, transport_error, BoxFuture, Core, Kind, Request, Response, Transport,
+};
 
 /// Run a future to its end on this thread. With the blocking transport every
 /// step is already finished, so this returns after one poll.
@@ -42,34 +44,103 @@ pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-/// reqwest's blocking client: each send finishes before it returns.
+/// reqwest's blocking clients: each send finishes before it returns.
 pub(crate) struct BlockingHttp {
+    /// The coordinator: a total timeout, no redirects.
     http: reqwest::blocking::Client,
+    /// Presigned storage: timeouts per request.
+    transfer: reqwest::blocking::Client,
+    transfer_timeout: Duration,
     sleep: Sleeper,
 }
 
-impl Transport for BlockingHttp {
-    fn send(&self, req: Request) -> BoxFuture<'_, std::result::Result<Response, String>> {
-        let hide = req.hide_url;
-        let mut b = self.http.request(req.method, &req.url);
+impl BlockingHttp {
+    /// The request on the client its kind goes through. A download's
+    /// timeout bounds the wait for the answer and then each read of the body
+    /// (reqwest's blocking reads), so it is an idle timeout, not a total one.
+    fn build(&self, req: Request) -> reqwest::blocking::RequestBuilder {
+        let mut b = match req.kind {
+            Kind::Api => self.http.request(req.method, &req.url),
+            Kind::Download => self
+                .transfer
+                .request(req.method, &req.url)
+                .timeout(self.transfer_timeout),
+            Kind::Upload(d) => self.transfer.request(req.method, &req.url).timeout(d),
+        };
         for (k, v) in req.headers {
             b = b.header(k, v);
         }
         if let Some(body) = req.body {
-            b = b.body(body);
+            b = b.body(reqwest::blocking::Body::from(body));
         }
-        let result = b.send().and_then(|resp| {
+        b
+    }
+}
+
+impl Transport for BlockingHttp {
+    fn send(&self, req: Request) -> BoxFuture<'_, std::result::Result<Response, String>> {
+        use std::io::Read;
+        let hide = req.hide_url();
+        let result = self.build(req).send().map_err(|e| transport_error(e, hide));
+        let result = result.and_then(|mut resp| {
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            resp.bytes().map(|body| Response {
+            let mut body = Vec::new();
+            resp.read_to_end(&mut body).map_err(|e| e.to_string())?;
+            Ok(Response {
                 status,
                 headers,
-                body: body.to_vec(),
+                body,
             })
         });
-        Box::pin(std::future::ready(
-            result.map_err(|e| transport_error(e, hide)),
-        ))
+        Box::pin(std::future::ready(result))
+    }
+
+    fn download_to<'a>(
+        &'a self,
+        req: Request,
+        path: &'a Path,
+    ) -> BoxFuture<'a, std::result::Result<(Response, u64), String>> {
+        use std::io::{Read, Write};
+        let hide = req.hide_url();
+        let result = (|| {
+            let mut resp = self.build(req).send().map_err(|e| transport_error(e, hide))?;
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            if !(200..300).contains(&status) {
+                let mut body = Vec::new();
+                let _ = resp.by_ref().take(64 << 10).read_to_end(&mut body);
+                return Ok((
+                    Response {
+                        status,
+                        headers,
+                        body,
+                    },
+                    0,
+                ));
+            }
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+            let n = std::io::copy(&mut resp, &mut w).map_err(|e| e.to_string())?;
+            w.flush().map_err(|e| e.to_string())?;
+            w.into_inner()
+                .map_err(|e| e.to_string())?
+                .sync_all()
+                .map_err(|e| e.to_string())?;
+            Ok((
+                Response {
+                    status,
+                    headers,
+                    body: vec![],
+                },
+                n,
+            ))
+        })();
+        Box::pin(std::future::ready(result))
     }
 
     fn sleep(&self, d: Duration) -> BoxFuture<'_, ()> {
@@ -77,7 +148,6 @@ impl Transport for BlockingHttp {
         Box::pin(std::future::ready(()))
     }
 
-    #[cfg(feature = "relay")]
     fn blocking<R: Send + 'static>(
         &self,
         f: Box<dyn FnOnce() -> R + Send + 'static>,
@@ -108,6 +178,14 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client> {
         let http = with_tls!(reqwest::blocking::Client::builder())
             .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(|e| Error::new(0, "config", e.to_string()))?;
+        let transfer = with_tls!(reqwest::blocking::Client::builder())
+            .timeout(None)
+            .connect_timeout(TRANSFER_CONNECT_TIMEOUT)
+            .redirect(transfer_redirects())
             .user_agent(USER_AGENT)
             .build()
             .map_err(|e| Error::new(0, "config", e.to_string()))?;
@@ -115,7 +193,12 @@ impl ClientBuilder {
             .sleep
             .clone()
             .unwrap_or_else(|| Arc::new(std::thread::sleep));
-        let core = self.core(BlockingHttp { http, sleep })?;
+        let core = self.core(BlockingHttp {
+            http,
+            transfer,
+            transfer_timeout: self.transfer_timeout,
+            sleep,
+        })?;
         Ok(Client {
             inner: Arc::new(core),
         })
@@ -563,12 +646,23 @@ impl Client {
         version: &str,
         data: &[u8],
     ) -> Result<String> {
+        let data = bytes::Bytes::copy_from_slice(data);
         block_on(self.inner.upload_artifact(project_id, name, version, data))
     }
 
-    /// The bytes of an artifact, fetched through its presigned GET URL.
+    /// The bytes of an artifact, fetched through its presigned GET URL. For
+    /// a large file, [`Client::download_artifact_to`] does not hold it in
+    /// memory.
     pub fn download_artifact(&self, artifact_id: &str) -> Result<Vec<u8>> {
         block_on(self.inner.download_artifact(artifact_id))
+    }
+
+    /// Write an artifact's file to `path` as it arrives (through a `.part`
+    /// file next to it, renamed once complete; nothing is left on failure),
+    /// and return the bytes written. A download fails only when no byte
+    /// arrives for [`ClientBuilder::transfer_timeout`].
+    pub fn download_artifact_to(&self, artifact_id: &str, path: impl AsRef<Path>) -> Result<u64> {
+        block_on(self.inner.download_artifact_to(artifact_id, path.as_ref()))
     }
 }
 

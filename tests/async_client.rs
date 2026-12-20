@@ -114,13 +114,14 @@ async fn a_refused_gpu_falls_back_to_cpus_with_its_own_key() {
         .idempotency_key("job-7");
     let job = c.submit(&spec).await.unwrap();
     assert!(job.fallback.contains("refused"), "{}", job.fallback);
-    // CuPy's CUDA 12 build is installed by a setup job, cancelled with the
-    // refused GPU job; the CPU job has the key plus ":cpu".
+    // CuPy's CUDA 12 build is installed by a setup job (key "job-7:setup"),
+    // cancelled with the refused GPU job; the CPU job has the same key, since
+    // a refused submit stores nothing.
     let p = posts(&st);
     assert_eq!(p.len(), 3);
     assert_eq!(p[1]["class"], "gpu.s");
     assert!(p[2].get("class").is_none());
-    assert_eq!(submit_keys(&st)[1..], ["job-7", "job-7:cpu"]);
+    assert_eq!(submit_keys(&st), ["job-7:setup", "job-7", "job-7"]);
     assert_eq!(st.lock().unwrap().cancelled, ["j1"]);
 
     // A library that needs a real GPU is refused, not run on CPUs.

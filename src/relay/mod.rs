@@ -9,6 +9,7 @@ pub(crate) mod xfer;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -23,6 +24,10 @@ use crate::transfer::{input_entry, InputsMode, Local, TransferOptions};
 const ROUNDS: usize = 3;
 /// Each splice ticket request long-polls this many seconds.
 const TICKET_WAIT_S: u64 = 20;
+/// Without `relay_wait`: how long past the job's `timeout_s` a relayed send
+/// waits for a host, and the wait for a job without one.
+const RELAY_WAIT_MARGIN: Duration = Duration::from_secs(600);
+const RELAY_WAIT_DEFAULT: Duration = Duration::from_secs(3600);
 
 /// Fallback reasons reported to the coordinator.
 const REASON_RELAY_UNAVAILABLE: &str = "relay_unavailable";
@@ -55,6 +60,8 @@ enum Via {
     Mismatch(String),
     /// Try again; with a fallback reason to report.
     Retry(Option<&'static str>, String),
+    /// The wait for a host ran out ([`crate::ClientBuilder::relay_wait`]).
+    Expired,
 }
 
 impl<T: Transport> Core<T> {
@@ -196,7 +203,7 @@ impl<T: Transport> Core<T> {
             let project = self.files_project(&spec).await?;
             for l in locals {
                 if self
-                    .artifacts_ready(&project, std::slice::from_ref(&l.artifact))
+                    .artifacts_ready_with(&project, &[(l.artifact.as_str(), Some(l.sha256.as_str()))])
                     .await?
                 {
                     continue;
@@ -206,17 +213,20 @@ impl<T: Transport> Core<T> {
             }
             spec = spec.field("project_id", json!(project));
         }
+        let wait = self.relay_wait.unwrap_or_else(|| {
+            spec.field_value("timeout_s")
+                .and_then(Value::as_u64)
+                .filter(|s| *s > 0)
+                .map(|s| Duration::from_secs(s) + RELAY_WAIT_MARGIN)
+                .unwrap_or(RELAY_WAIT_DEFAULT)
+        });
+        let deadline = Instant::now().checked_add(wait);
         let job = self.submit_with(&spec, None).await?;
-        let send = Box::pin(self.send_inputs(&job.id, &plan, opts));
+        let send = Box::pin(self.send_inputs(&job.id, &plan, opts, deadline));
         let store = Box::pin(async move {
             for (file, created) in &pending {
-                let data = std::fs::read(file).map_err(|e| {
-                    (
-                        file.clone(),
-                        Error::new(0, "invalid_request", e.to_string()),
-                    )
-                })?;
-                if let Err(e) = self.put_artifact(created, &data).await {
+                let data = self.read_file(file).await.map_err(|e| (file.clone(), e))?;
+                if let Err(e) = self.put_artifact(created, data).await {
                     return Err((file.clone(), e));
                 }
             }
@@ -237,20 +247,35 @@ impl<T: Transport> Core<T> {
     }
 
     /// Send through the relays: nearest relay first, then the next; every
-    /// relay twice per round, three rounds; then the store copy (durable) or
-    /// an error (direct).
-    async fn send_inputs(&self, job_id: &str, plan: &Plan, opts: &TransferOptions) -> Result<()> {
+    /// relay twice per round, three rounds, all before `deadline` (None: no
+    /// limit); then the store copy (durable) or an error (direct).
+    async fn send_inputs(
+        &self,
+        job_id: &str,
+        plan: &Plan,
+        opts: &TransferOptions,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         let job = util::parse_uuid(job_id)
             .ok_or_else(|| Error::new(0, "decode", format!("job id {job_id:?} is not a UUID")))?;
-        for _ in 0..ROUNDS {
+        let mut expired = false;
+        'rounds: for _ in 0..ROUNDS {
             for name in &plan.shared.ranked {
                 for _ in 0..2 {
-                    match self.send_via(job_id, job, name, plan).await {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        expired = true;
+                        break 'rounds;
+                    }
+                    match self.send_via(job_id, job, name, plan, deadline).await {
                         Ok(sent) => {
                             opts.note(&format!("Sent {sent} input bytes through relay {name}."));
                             return Ok(());
                         }
                         Err(Via::Done) => return Ok(()),
+                        Err(Via::Expired) => {
+                            expired = true;
+                            break 'rounds;
+                        }
                         Err(Via::Mismatch(m)) => {
                             return Err(Error::new(
                                 0,
@@ -271,15 +296,23 @@ impl<T: Transport> Core<T> {
                 self.report(job_id, "relay", REASON_RELAY_UNAVAILABLE).await;
             }
         }
+        let why = if expired {
+            "No host joined a relay in time (relay_wait)"
+        } else {
+            "No relay could carry the inputs"
+        };
         if plan.mode == InputsMode::Durable {
             self.report(job_id, "store", REASON_STORE).await;
-            opts.note("No relay could carry the inputs; the host takes the store copy.");
+            opts.note(&format!("{why}; the host takes the store copy."));
             return Ok(());
+        }
+        if expired {
+            self.report(job_id, "relay", REASON_PEER_TIMEOUT).await;
         }
         Err(Error::new(
             0,
             FAILURE_INPUTS_UNAVAILABLE,
-            "no relay could carry the inputs, and with InputsMode::Direct there is no store copy: the job fails with inputs_unavailable. Submit it again, or use InputsMode::Durable",
+            format!("{why}, and with InputsMode::Direct there is no store copy: the job fails with inputs_unavailable. Submit it again, or use InputsMode::Durable"),
         ))
     }
 
@@ -304,10 +337,22 @@ impl<T: Transport> Core<T> {
         job: [u8; 16],
         name: &str,
         plan: &Plan,
+        deadline: Option<Instant>,
     ) -> std::result::Result<u64, Via> {
         let path = format!("/jobs/{}/relay-ticket", enc(job_id));
-        let body = json!({"relay": name, "direction": "input", "wait_s": TICKET_WAIT_S});
         let resp = loop {
+            // Long-poll no longer than the wait has left.
+            let wait_s = match deadline {
+                Some(d) => {
+                    let left = d.saturating_duration_since(Instant::now()).as_secs();
+                    if left == 0 {
+                        return Err(Via::Expired);
+                    }
+                    left.min(TICKET_WAIT_S)
+                }
+                None => TICKET_WAIT_S,
+            };
+            let body = json!({"relay": name, "direction": "input", "wait_s": wait_s});
             match self.request(Method::POST, &path, Some(&body)).await {
                 Err(e) if e.status == 409 => return Err(Via::Done),
                 Err(e) => return Err(Via::Retry(None, e.to_string())),

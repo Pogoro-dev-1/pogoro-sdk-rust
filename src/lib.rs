@@ -77,8 +77,10 @@ pub use async_client::{AsyncClient, LogStream};
 pub use auto::{AutoPlan, Estimate, JobSizeInfo};
 #[cfg(feature = "blocking")]
 pub use blocking::{Client, Logs};
+#[allow(deprecated)]
+pub use client::fallback_idempotency_key;
 pub use client::{
-    check_idempotency_key, check_server_url, config_path, fallback_idempotency_key, getenv,
+    check_idempotency_key, check_server_url, config_path, getenv,
     new_idempotency_key, resolve_login, ClientBuilder, EstimateHook, InvokeOptions, KeyLimits,
     LogSink, OnDone, OnEstimate, RunManyOptions, Sleeper, Spend, WaitOptions, DEFAULT_KEY_SCOPES,
     FALLBACK_CPU, FALLBACK_RAM_MB, IDEMPOTENCY_HEADER, PRODUCTION_COORDINATOR, REPLAYED_HEADER,

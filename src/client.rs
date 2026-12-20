@@ -169,7 +169,13 @@ pub type LogSink<'a> = Box<dyn FnMut(&str) + Send + 'a>;
 
 /// Options for [`crate::Client::invoke`] and [`crate::Client::follow`].
 pub struct InvokeOptions<'a> {
-    /// How long to wait before cancelling the job (default 600 s).
+    /// How long to wait before cancelling the job (default 600 s). This is
+    /// the whole wait, queueing included, and it does not follow the job's
+    /// own `timeout_s`: for a job that may run longer than 10 minutes, set
+    /// it (for example to the job's `timeout_s` plus the time it may queue),
+    /// or the job is cancelled at 600 s. Errors reading the job (connection
+    /// errors, 429, 5xx) do not end the wait; they are retried until this
+    /// timeout.
     pub timeout: Duration,
     /// Cancel the job once it costs more than this many US dollars (checked at each poll).
     pub max_cost_usd: Option<f64>,
@@ -322,6 +328,9 @@ pub struct ClientBuilder {
     pub(crate) retry_max: Duration,
     pub(crate) sleep: Option<Sleeper>,
     pub(crate) gpu_enabled: Option<bool>,
+    pub(crate) transfer_timeout: Duration,
+    pub(crate) print_estimates: bool,
+    pub(crate) relay_wait: Option<Duration>,
 }
 
 impl std::fmt::Debug for ClientBuilder {
@@ -346,10 +355,15 @@ impl ClientBuilder {
             retry_max: Duration::from_secs(10),
             sleep: None,
             gpu_enabled: None,
+            transfer_timeout: DEFAULT_TRANSFER_TIMEOUT,
+            print_estimates: true,
+            relay_wait: None,
         }
     }
 
-    /// The timeout of one HTTP request (default 30 s).
+    /// The timeout of one HTTP request to the coordinator (default 30 s).
+    /// Transfers to and from presigned storage URLs use
+    /// [`ClientBuilder::transfer_timeout`] instead.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = d;
         self
@@ -388,6 +402,34 @@ impl ClientBuilder {
         self.gpu_enabled = Some(yes);
         self
     }
+    /// How long an artifact transfer to or from a presigned storage URL may
+    /// go without progress (default 60 s). There is no limit on a transfer's
+    /// total time: a download fails only when no byte arrives for this long.
+    /// An upload's request (in reqwest, the body send and the wait for the
+    /// answer are one step) may take this long plus one second per 64 KiB
+    /// it sends. Connecting may take at most 30 s.
+    pub fn transfer_timeout(mut self, d: Duration) -> Self {
+        self.transfer_timeout = d;
+        self
+    }
+    /// Whether an [`crate::JobSpec::auto`] submit without an `on_estimate`
+    /// hook prints its pick and price to stderr (default true). Off, it is
+    /// sent without a word (and logged through `tracing` with feature
+    /// `tracing`).
+    pub fn print_estimates(mut self, yes: bool) -> Self {
+        self.print_estimates = yes;
+        self
+    }
+    /// The longest a relayed send ([`crate::Transfer::Relay`] and
+    /// [`crate::Transfer::Auto`]) waits for a host to take the job and join a
+    /// relay. Past it, durable inputs are left to the store copy and direct
+    /// ones fail. Default: the job's `timeout_s` plus 10 minutes, else 1
+    /// hour. A stream that is moving bytes is not cut by it; each read or
+    /// write on a relay stream still times out after 120 s idle.
+    pub fn relay_wait(mut self, d: Duration) -> Self {
+        self.relay_wait = Some(d);
+        self
+    }
 
     /// The settings every client needs, with `http` as its transport.
     #[cfg(any(feature = "blocking", feature = "async"))]
@@ -401,6 +443,11 @@ impl ClientBuilder {
             max_retries: self.max_retries,
             retry_base: self.retry_base,
             retry_max: self.retry_max,
+            allow_insecure: self.allow_insecure,
+            transfer_timeout: self.transfer_timeout,
+            print_estimates: self.print_estimates,
+            relay_wait: self.relay_wait,
+            setups: Default::default(),
             gpu_enabled: self.gpu_enabled.unwrap_or_else(|| {
                 matches!(
                     getenv("GPU_ENABLED").to_ascii_lowercase().as_str(),
@@ -469,12 +516,46 @@ pub fn check_idempotency_key(key: &str) -> Result<&str> {
     }
 }
 
-/// The key of the CPU job sent after a GPU submit with `key` was refused:
-/// another key, and the same one each time for the same `key`.
-pub fn fallback_idempotency_key(key: &str) -> String {
-    if key.len() + 4 <= 128 {
-        format!("{key}:cpu")
+/// The key `{key}{suffix}`, or, when that is over 128 characters, the
+/// SHA-256 (hex) of `key` with the suffix: the same each time for the same
+/// `key`, and a valid key whenever `key` is.
+pub(crate) fn derive_idempotency_key(key: &str, suffix: &str) -> String {
+    if key.len() + suffix.len() <= 128 {
+        format!("{key}{suffix}")
     } else {
-        format!("{}:cpu", hex(&Sha256::digest(key.as_bytes())))
+        format!("{}{suffix}", hex(&Sha256::digest(key.as_bytes())))
     }
 }
+
+/// The key of a setup job (see [`crate::gpu_setup`]) sent for a GPU job
+/// submitted with `key`: `{key}:setup`, hashed down when too long.
+pub(crate) fn setup_idempotency_key(key: &str) -> String {
+    derive_idempotency_key(key, ":setup")
+}
+
+/// The key the CPU job was sent with, before 0.4.2, after a GPU submit with
+/// `key` was refused: `{key}:cpu`, hashed down when too long.
+#[deprecated(
+    since = "0.4.2",
+    note = "the CPU fallback is now sent with the submit's own key; this is no longer used"
+)]
+pub fn fallback_idempotency_key(key: &str) -> String {
+    derive_idempotency_key(key, ":cpu")
+}
+
+/// Redirects of presigned transfers: followed only to https, at most 5.
+#[cfg(any(feature = "blocking", feature = "async"))]
+pub(crate) fn transfer_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|a| {
+        if a.previous().len() >= 5 || a.url().scheme() != "https" {
+            a.stop()
+        } else {
+            a.follow()
+        }
+    })
+}
+
+/// How long a presigned transfer may go without progress, by default.
+pub(crate) const DEFAULT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long connecting to presigned storage may take.
+pub(crate) const TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);

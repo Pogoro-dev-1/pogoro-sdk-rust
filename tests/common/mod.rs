@@ -74,6 +74,8 @@ pub struct St {
     pub parts: Vec<(u64, String, Vec<u8>)>,
     /// Every part PUT tried, by number.
     pub part_puts: Vec<u64>,
+    /// Answers for GET /v1/jobs/<id>, in order, before the usual one.
+    pub job_gets: VecDeque<Step>,
 }
 
 /// Start the fake coordinator: its URL and its state.
@@ -311,7 +313,21 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
             (200, json!({"url": format!("{url}/blob/{name}")}), vec![])
         }
         "GET" if path.starts_with("/blob/") => {
-            let code = *s.artifacts.get(&path["/blob/".len()..]).unwrap_or(&404);
+            let name = &path["/blob/".len()..];
+            let ranged = s.seen.last().is_some_and(|x| x.range.is_some());
+            // A whole read of an uploaded file gets its bytes.
+            if let (false, Some(data)) = (ranged, s.uploads.get(name).cloned()) {
+                drop(s);
+                let mut w = stream;
+                let _ = write!(
+                    w,
+                    "HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = w.write_all(&data);
+                return;
+            }
+            let code = *s.artifacts.get(name).unwrap_or(&404);
             drop(s);
             let body = if code == 206 { "x" } else { "" };
             let mut w = stream;
@@ -341,6 +357,12 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                 json!([])
             };
             (200, json!({"chunks": chunks, "next_seq": 1}), vec![])
+        }
+        "GET" if path.starts_with("/v1/jobs/") && !s.job_gets.is_empty() => {
+            match s.job_gets.pop_front() {
+                Some(Step::Answer(code, out, h)) => (code, out, h),
+                _ => return, // the connection closes unanswered
+            }
         }
         "GET" if path.starts_with("/v1/jobs/") => {
             let id = seg(3);

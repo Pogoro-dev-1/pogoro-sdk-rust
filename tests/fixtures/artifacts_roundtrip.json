@@ -1,0 +1,9 @@
+[
+  {"method": "GET", "path": "/v1/projects", "status": 200, "body": {"projects": [{"id": "11111111-0000-4000-8000-000000000001", "org_id": "55555555-0000-4000-8000-000000000001", "name": "other", "created_at": "2026-11-11T10:00:00Z"}, {"id": "11111111-0000-4000-8000-000000000002", "org_id": "55555555-0000-4000-8000-000000000001", "name": "default", "created_at": "2026-11-11T10:00:00Z"}]}},
+  {"method": "POST", "path": "/v1/artifacts", "status": 201, "request": {"project_id": "11111111-0000-4000-8000-000000000002", "name": "data.bin", "version": "v1"}, "body": {"id": "22222222-0000-4000-8000-000000000001", "put_url": "{base}/storage/put/data.bin", "headers": {"x-amz-meta-test": "1"}}},
+  {"method": "PUT", "path": "/storage/put/data.bin", "status": 200, "storage": true, "raw": ""},
+  {"method": "POST", "path": "/v1/artifacts/22222222-0000-4000-8000-000000000001/complete", "status": 200, "request": {"digest": "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "size_bytes": 5}, "body": {"id": "22222222-0000-4000-8000-000000000001", "project_id": "11111111-0000-4000-8000-000000000002", "name": "data.bin", "version": "v1", "digest": "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "size_bytes": 5, "expires_at": null, "created_at": "2026-11-11T10:00:00Z"}},
+  {"method": "GET", "path": "/v1/artifacts", "status": 200, "body": {"artifacts": [{"id": "22222222-0000-4000-8000-000000000001", "project_id": "11111111-0000-4000-8000-000000000002", "name": "data.bin", "version": "v1", "digest": "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "size_bytes": 5, "expires_at": null, "created_at": "2026-11-11T10:00:00Z"}]}},
+  {"method": "GET", "path": "/v1/artifacts/22222222-0000-4000-8000-000000000001/get", "status": 200, "body": {"url": "{base}/storage/get/data.bin"}},
+  {"method": "GET", "path": "/storage/get/data.bin", "status": 200, "storage": true, "raw": "hello"}
+]

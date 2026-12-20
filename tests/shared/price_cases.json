@@ -1,0 +1,709 @@
+{
+ "note": "Shared price cases: every Pogoro cost estimate must give these exact values.",
+ "cases": [
+  {
+   "name": "rates0-cpu1-ram512-t120",
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 256,
+    "max_parts": 16,
+    "cpu_price_per_hour_micros": 20000,
+    "ram_price_per_gb_hour_micros": 2500,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 512,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 178,
+    "max_micros": 712,
+    "hourly_micros": 21360
+   }
+  },
+  {
+   "name": "rates0-cpu1-ram2048-t120",
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 256,
+    "max_parts": 16,
+    "cpu_price_per_hour_micros": 20000,
+    "ram_price_per_gb_hour_micros": 2500,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 2048,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 209,
+    "max_micros": 836,
+    "hourly_micros": 25080
+   }
+  },
+  {
+   "name": "rates0-cpu2-ram4096-t600",
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 256,
+    "max_parts": 16,
+    "cpu_price_per_hour_micros": 20000,
+    "ram_price_per_gb_hour_micros": 2500,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 2,
+   "ram_mb": 4096,
+   "timeout_s": 600,
+   "want": {
+    "tick_micros": 417,
+    "max_micros": 8340,
+    "hourly_micros": 50040
+   }
+  },
+  {
+   "name": "rates0-cpu4-ram8192-t1800",
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 256,
+    "max_parts": 16,
+    "cpu_price_per_hour_micros": 20000,
+    "ram_price_per_gb_hour_micros": 2500,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 4,
+   "ram_mb": 8192,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 834,
+    "max_micros": 50040,
+    "hourly_micros": 100080
+   }
+  },
+  {
+   "name": "rates0-cpu3-ram1000-t600",
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 256,
+    "max_parts": 16,
+    "cpu_price_per_hour_micros": 20000,
+    "ram_price_per_gb_hour_micros": 2500,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 3,
+   "ram_mb": 1000,
+   "timeout_s": 600,
+   "want": {
+    "tick_micros": 521,
+    "max_micros": 10420,
+    "hourly_micros": 62520
+   }
+  },
+  {
+   "name": "rates0-cpu8-ram32768-t1800",
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 256,
+    "max_parts": 16,
+    "cpu_price_per_hour_micros": 20000,
+    "ram_price_per_gb_hour_micros": 2500,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 8,
+   "ram_mb": 32768,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 2000,
+    "max_micros": 120000,
+    "hourly_micros": 240000
+   }
+  },
+  {
+   "name": "rates0-cpu1-ram1-t120",
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 256,
+    "max_parts": 16,
+    "cpu_price_per_hour_micros": 20000,
+    "ram_price_per_gb_hour_micros": 2500,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 1,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 167,
+    "max_micros": 668,
+    "hourly_micros": 20040
+   }
+  },
+  {
+   "name": "rates0-cpu16-ram65536-t1800",
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 256,
+    "max_parts": 16,
+    "cpu_price_per_hour_micros": 20000,
+    "ram_price_per_gb_hour_micros": 2500,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 16,
+   "ram_mb": 65536,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 4000,
+    "max_micros": 240000,
+    "hourly_micros": 480000
+   }
+  },
+  {
+   "name": "rates1-cpu1-ram512-t120",
+   "bounds": {
+    "max_cpu": 16,
+    "min_ram_mb": 256,
+    "max_ram_mb": 65536,
+    "ram_step_mb": 256,
+    "max_parts": 8,
+    "cpu_price_per_hour_micros": 12345,
+    "ram_price_per_gb_hour_micros": 6789,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 512,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 132,
+    "max_micros": 528,
+    "hourly_micros": 15840
+   }
+  },
+  {
+   "name": "rates1-cpu1-ram2048-t120",
+   "bounds": {
+    "max_cpu": 16,
+    "min_ram_mb": 256,
+    "max_ram_mb": 65536,
+    "ram_step_mb": 256,
+    "max_parts": 8,
+    "cpu_price_per_hour_micros": 12345,
+    "ram_price_per_gb_hour_micros": 6789,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 2048,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 217,
+    "max_micros": 868,
+    "hourly_micros": 26040
+   }
+  },
+  {
+   "name": "rates1-cpu2-ram4096-t600",
+   "bounds": {
+    "max_cpu": 16,
+    "min_ram_mb": 256,
+    "max_ram_mb": 65536,
+    "ram_step_mb": 256,
+    "max_parts": 8,
+    "cpu_price_per_hour_micros": 12345,
+    "ram_price_per_gb_hour_micros": 6789,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 2,
+   "ram_mb": 4096,
+   "timeout_s": 600,
+   "want": {
+    "tick_micros": 433,
+    "max_micros": 8660,
+    "hourly_micros": 51960
+   }
+  },
+  {
+   "name": "rates1-cpu4-ram8192-t1800",
+   "bounds": {
+    "max_cpu": 16,
+    "min_ram_mb": 256,
+    "max_ram_mb": 65536,
+    "ram_step_mb": 256,
+    "max_parts": 8,
+    "cpu_price_per_hour_micros": 12345,
+    "ram_price_per_gb_hour_micros": 6789,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 4,
+   "ram_mb": 8192,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 865,
+    "max_micros": 51900,
+    "hourly_micros": 103800
+   }
+  },
+  {
+   "name": "rates1-cpu3-ram1000-t600",
+   "bounds": {
+    "max_cpu": 16,
+    "min_ram_mb": 256,
+    "max_ram_mb": 65536,
+    "ram_step_mb": 256,
+    "max_parts": 8,
+    "cpu_price_per_hour_micros": 12345,
+    "ram_price_per_gb_hour_micros": 6789,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 3,
+   "ram_mb": 1000,
+   "timeout_s": 600,
+   "want": {
+    "tick_micros": 364,
+    "max_micros": 7280,
+    "hourly_micros": 43680
+   }
+  },
+  {
+   "name": "rates1-cpu8-ram32768-t1800",
+   "bounds": {
+    "max_cpu": 16,
+    "min_ram_mb": 256,
+    "max_ram_mb": 65536,
+    "ram_step_mb": 256,
+    "max_parts": 8,
+    "cpu_price_per_hour_micros": 12345,
+    "ram_price_per_gb_hour_micros": 6789,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 8,
+   "ram_mb": 32768,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 2634,
+    "max_micros": 158040,
+    "hourly_micros": 316080
+   }
+  },
+  {
+   "name": "rates1-cpu1-ram1-t120",
+   "bounds": {
+    "max_cpu": 16,
+    "min_ram_mb": 256,
+    "max_ram_mb": 65536,
+    "ram_step_mb": 256,
+    "max_parts": 8,
+    "cpu_price_per_hour_micros": 12345,
+    "ram_price_per_gb_hour_micros": 6789,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 1,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 103,
+    "max_micros": 412,
+    "hourly_micros": 12360
+   }
+  },
+  {
+   "name": "rates1-cpu16-ram65536-t1800",
+   "bounds": {
+    "max_cpu": 16,
+    "min_ram_mb": 256,
+    "max_ram_mb": 65536,
+    "ram_step_mb": 256,
+    "max_parts": 8,
+    "cpu_price_per_hour_micros": 12345,
+    "ram_price_per_gb_hour_micros": 6789,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 16,
+   "ram_mb": 65536,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 5267,
+    "max_micros": 316020,
+    "hourly_micros": 632040
+   }
+  },
+  {
+   "name": "rates2-cpu1-ram512-t120",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 1,
+    "ram_price_per_gb_hour_micros": 1,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 512,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 1,
+    "max_micros": 4,
+    "hourly_micros": 120
+   }
+  },
+  {
+   "name": "rates2-cpu1-ram2048-t120",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 1,
+    "ram_price_per_gb_hour_micros": 1,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 2048,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 1,
+    "max_micros": 4,
+    "hourly_micros": 120
+   }
+  },
+  {
+   "name": "rates2-cpu2-ram4096-t600",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 1,
+    "ram_price_per_gb_hour_micros": 1,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 2,
+   "ram_mb": 4096,
+   "timeout_s": 600,
+   "want": {
+    "tick_micros": 1,
+    "max_micros": 20,
+    "hourly_micros": 120
+   }
+  },
+  {
+   "name": "rates2-cpu4-ram8192-t1800",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 1,
+    "ram_price_per_gb_hour_micros": 1,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 4,
+   "ram_mb": 8192,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 1,
+    "max_micros": 60,
+    "hourly_micros": 120
+   }
+  },
+  {
+   "name": "rates2-cpu3-ram1000-t600",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 1,
+    "ram_price_per_gb_hour_micros": 1,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 3,
+   "ram_mb": 1000,
+   "timeout_s": 600,
+   "want": {
+    "tick_micros": 1,
+    "max_micros": 20,
+    "hourly_micros": 120
+   }
+  },
+  {
+   "name": "rates2-cpu8-ram32768-t1800",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 1,
+    "ram_price_per_gb_hour_micros": 1,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 8,
+   "ram_mb": 32768,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 1,
+    "max_micros": 60,
+    "hourly_micros": 120
+   }
+  },
+  {
+   "name": "rates2-cpu1-ram1-t120",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 1,
+    "ram_price_per_gb_hour_micros": 1,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 1,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 1,
+    "max_micros": 4,
+    "hourly_micros": 120
+   }
+  },
+  {
+   "name": "rates2-cpu16-ram65536-t1800",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 1,
+    "ram_price_per_gb_hour_micros": 1,
+    "tick_seconds": 30,
+    "currency": "USD"
+   },
+   "cpu": 16,
+   "ram_mb": 65536,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 1,
+    "max_micros": 60,
+    "hourly_micros": 120
+   }
+  },
+  {
+   "name": "rates3-cpu1-ram512-t120",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 0,
+    "ram_price_per_gb_hour_micros": 0,
+    "tick_seconds": 0,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 512,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 0,
+    "max_micros": 0,
+    "hourly_micros": 0
+   }
+  },
+  {
+   "name": "rates3-cpu1-ram2048-t120",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 0,
+    "ram_price_per_gb_hour_micros": 0,
+    "tick_seconds": 0,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 2048,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 0,
+    "max_micros": 0,
+    "hourly_micros": 0
+   }
+  },
+  {
+   "name": "rates3-cpu2-ram4096-t600",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 0,
+    "ram_price_per_gb_hour_micros": 0,
+    "tick_seconds": 0,
+    "currency": "USD"
+   },
+   "cpu": 2,
+   "ram_mb": 4096,
+   "timeout_s": 600,
+   "want": {
+    "tick_micros": 0,
+    "max_micros": 0,
+    "hourly_micros": 0
+   }
+  },
+  {
+   "name": "rates3-cpu4-ram8192-t1800",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 0,
+    "ram_price_per_gb_hour_micros": 0,
+    "tick_seconds": 0,
+    "currency": "USD"
+   },
+   "cpu": 4,
+   "ram_mb": 8192,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 0,
+    "max_micros": 0,
+    "hourly_micros": 0
+   }
+  },
+  {
+   "name": "rates3-cpu3-ram1000-t600",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 0,
+    "ram_price_per_gb_hour_micros": 0,
+    "tick_seconds": 0,
+    "currency": "USD"
+   },
+   "cpu": 3,
+   "ram_mb": 1000,
+   "timeout_s": 600,
+   "want": {
+    "tick_micros": 0,
+    "max_micros": 0,
+    "hourly_micros": 0
+   }
+  },
+  {
+   "name": "rates3-cpu8-ram32768-t1800",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 0,
+    "ram_price_per_gb_hour_micros": 0,
+    "tick_seconds": 0,
+    "currency": "USD"
+   },
+   "cpu": 8,
+   "ram_mb": 32768,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 0,
+    "max_micros": 0,
+    "hourly_micros": 0
+   }
+  },
+  {
+   "name": "rates3-cpu1-ram1-t120",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 0,
+    "ram_price_per_gb_hour_micros": 0,
+    "tick_seconds": 0,
+    "currency": "USD"
+   },
+   "cpu": 1,
+   "ram_mb": 1,
+   "timeout_s": 120,
+   "want": {
+    "tick_micros": 0,
+    "max_micros": 0,
+    "hourly_micros": 0
+   }
+  },
+  {
+   "name": "rates3-cpu16-ram65536-t1800",
+   "bounds": {
+    "max_cpu": 4,
+    "min_ram_mb": 512,
+    "max_ram_mb": 8192,
+    "ram_step_mb": 256,
+    "max_parts": 0,
+    "cpu_price_per_hour_micros": 0,
+    "ram_price_per_gb_hour_micros": 0,
+    "tick_seconds": 0,
+    "currency": "USD"
+   },
+   "cpu": 16,
+   "ram_mb": 65536,
+   "timeout_s": 1800,
+   "want": {
+    "tick_micros": 0,
+    "max_micros": 0,
+    "hourly_micros": 0
+   }
+  }
+ ]
+}

@@ -1,0 +1,4 @@
+[
+  {"method": "POST", "path": "/v1/jobs", "status": 429, "headers": {"Retry-After": "0"}, "body": {"error": {"code": "rate_limited", "message": "slow down", "details": {}}}},
+  {"method": "POST", "path": "/v1/jobs", "status": 201, "body": {"id": "7d1f0c1e-0000-4000-8000-000000000002", "status": "queued", "image_digest": null, "command": ["echo", "hello"], "cpu": 1, "ram_mb": 512, "arch": null, "network": "none", "timeout_s": 600, "attempt": 1, "emulated": false, "exit_code": null, "failure_reason": null, "estimated_cost_micros": 0, "running_cost_micros": 0, "created_at": "2026-11-11T10:00:00Z", "started_at": null, "finished_at": null, "image": "alpine:3", "class": "cpu-small"}}
+]

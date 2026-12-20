@@ -1,0 +1,92 @@
+{
+ "note": "GPU job packages (pogoro/gpu_setup.py). Every SDK and the CLI must build the same setup job and prefix.",
+ "layout": 1,
+ "pkgs_dir": "/tmp/pgr-pkgs",
+ "parts": [
+  "/work/pgr-pkgs/part0",
+  "/work/pgr-pkgs/part1"
+ ],
+ "part_bytes": 268435456,
+ "total_bytes": 536870912,
+ "artifact_prefix": "pgr-pkgs-",
+ "unpack_prefix": "{ mkdir -p /tmp/pgr-pkgs && cat /work/pgr-pkgs/part0 /work/pgr-pkgs/part1 | tar -xzf - -C /tmp/pgr-pkgs && rm -f /work/pgr-pkgs/part0 /work/pgr-pkgs/part1; } || { echo 'pogoro: the packages for this GPU job could not be unpacked' >&2; exit 1; }; for d in /tmp/pgr-pkgs/lib/python3*/site-packages /tmp/pgr-pkgs/lib/python3*/dist-packages /tmp/pgr-pkgs/local/lib/python3*/dist-packages; do [ -d \"$d\" ] || continue; PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\"; for l in \"$d\"/nvidia/*/lib \"$d\"/tensorrt_libs; do [ -d \"$l\" ] && LD_LIBRARY_PATH=\"${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$l\"; done; done; [ -d /tmp/pgr-pkgs/bin ] && PATH=\"/tmp/pgr-pkgs/bin:$PATH\"; c=; for l in $(printf '%s' \"$LD_LIBRARY_PATH\" | tr ':' ' '); do [ -e \"$l/libcuda.so.1\" ] && c=1; done; [ -n \"$c\" ] || for l in /usr/lib/wsl/lib /usr/local/nvidia/lib64 /usr/local/nvidia/lib; do if [ -e \"$l/libcuda.so.1\" ]; then LD_LIBRARY_PATH=\"$l${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"; break; fi; done; export PYTHONPATH PATH LD_LIBRARY_PATH; ",
+ "example": {
+  "image": "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime",
+  "packages": [
+   "onnxruntime==1.20"
+  ],
+  "sources": {
+   "video.py": "import cupy\nfrom nvidia.dali import fn\n"
+  },
+  "detected": [
+   "cupy",
+   "dali",
+   "onnxruntime-gpu"
+  ],
+  "install": [
+   "onnxruntime-gpu==1.20",
+   "cupy-cuda12x",
+   "nvidia-dali-cuda120"
+  ],
+  "index_urls": [
+   "https://pypi.nvidia.com"
+  ],
+  "key": "4a63b6164aefed531179f71b",
+  "artifacts": [
+   "pgr-pkgs-4a63b6164aefed531179f71b-0",
+   "pgr-pkgs-4a63b6164aefed531179f71b-1"
+  ],
+  "setup_job": {
+   "image": "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime",
+   "command": [
+    "sh",
+    "-c",
+    "set -e; python -m pip install --quiet --disable-pip-version-check --no-input --root-user-action=ignore --prefix '/tmp/pgr-pkgs' --extra-index-url 'https://pypi.nvidia.com' -- 'onnxruntime-gpu==1.20' 'cupy-cuda12x' 'nvidia-dali-cuda120' 1>&2; python -c 'import os, sys, tarfile\nsrc, out = '\"'\"'/tmp/pgr-pkgs'\"'\"', '\"'\"'/work/out'\"'\"'\nos.makedirs(src, exist_ok=True)\nos.makedirs(out, exist_ok=True)\ntmp = '\"'\"'/tmp/pgr-pkgs.tgz'\"'\"'\nwith tarfile.open(tmp, '\"'\"'w:gz'\"'\"', compresslevel=6) as t:\n    t.add(src, arcname='\"'\"'.'\"'\"')\nn = os.path.getsize(tmp)\nif n > 536870912:\n    sys.exit('\"'\"'pogoro: the packages take %d MiB packed, over the 512 MiB a job can take in; '\"'\"'\n             '\"'\"'build an image with them and run it with image='\"'\"' % (n >> 20))\nwith open(tmp, '\"'\"'rb'\"'\"') as f:\n    for i in range(2):\n        part = os.path.join(out, '\"'\"'part%d'\"'\"' % i)\n        with open(part + '\"'\"'.tmp'\"'\"', '\"'\"'wb'\"'\"') as w:\n            left = 268435456\n            while left:\n                b = f.read(min(left, 1 << 20))\n                if not b:\n                    break\n                w.write(b)\n                left -= len(b)\n        os.replace(part + '\"'\"'.tmp'\"'\"', part)\nprint('\"'\"'pogoro: packages ready, %d MiB packed'\"'\"' % (n >> 20), file=sys.stderr)\n'"
+   ],
+   "cpu": 2,
+   "ram_mb": 4096,
+   "timeout_s": 3600,
+   "arch": "amd64",
+   "network": "egress-allowlist",
+   "egress_allow": [
+    "pypi.org",
+    "files.pythonhosted.org",
+    "pypi.nvidia.com"
+   ],
+   "project_id": "proj-1",
+   "outputs": [
+    {
+     "path": "/work/out/part0",
+     "artifact": "pgr-pkgs-4a63b6164aefed531179f71b-0"
+    },
+    {
+     "path": "/work/out/part1",
+     "artifact": "pgr-pkgs-4a63b6164aefed531179f71b-1"
+    }
+   ]
+  },
+  "gpu_job": {
+   "image": "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime",
+   "class": "gpu.s",
+   "command": [
+    "sh",
+    "-c",
+    "{ mkdir -p /tmp/pgr-pkgs && cat /work/pgr-pkgs/part0 /work/pgr-pkgs/part1 | tar -xzf - -C /tmp/pgr-pkgs && rm -f /work/pgr-pkgs/part0 /work/pgr-pkgs/part1; } || { echo 'pogoro: the packages for this GPU job could not be unpacked' >&2; exit 1; }; for d in /tmp/pgr-pkgs/lib/python3*/site-packages /tmp/pgr-pkgs/lib/python3*/dist-packages /tmp/pgr-pkgs/local/lib/python3*/dist-packages; do [ -d \"$d\" ] || continue; PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\"; for l in \"$d\"/nvidia/*/lib \"$d\"/tensorrt_libs; do [ -d \"$l\" ] && LD_LIBRARY_PATH=\"${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$l\"; done; done; [ -d /tmp/pgr-pkgs/bin ] && PATH=\"/tmp/pgr-pkgs/bin:$PATH\"; c=; for l in $(printf '%s' \"$LD_LIBRARY_PATH\" | tr ':' ' '); do [ -e \"$l/libcuda.so.1\" ] && c=1; done; [ -n \"$c\" ] || for l in /usr/lib/wsl/lib /usr/local/nvidia/lib64 /usr/local/nvidia/lib; do if [ -e \"$l/libcuda.so.1\" ]; then LD_LIBRARY_PATH=\"$l${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"; break; fi; done; export PYTHONPATH PATH LD_LIBRARY_PATH; python video.py"
+   ],
+   "project_id": "proj-1",
+   "inputs": [
+    {
+     "artifact": "pgr-pkgs-4a63b6164aefed531179f71b-0",
+     "path": "/work/pgr-pkgs/part0"
+    },
+    {
+     "artifact": "pgr-pkgs-4a63b6164aefed531179f71b-1",
+     "path": "/work/pgr-pkgs/part1"
+    }
+   ],
+   "after": [
+    "job-setup"
+   ]
+  }
+ }
+}

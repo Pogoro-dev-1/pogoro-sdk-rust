@@ -1,0 +1,680 @@
+{
+ "note": "CUDA-native libraries: how the SDK finds them in a job and how the job runs with them. The Python SDK is the source; the Node and Rust SDKs and the CLI carry a copy of tests/shared/cuda_libs.json. cpu: standin (runs on CPUs through the named stand-in when the CUDA fallback is on), native (the library runs on CPUs by itself), none (needs a real GPU). gpu: what a GPU job installs for CUDA 12.",
+ "version": 1,
+ "cuda": "12",
+ "images": {
+  "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime": [
+   "torch",
+   "torchvision",
+   "torchaudio",
+   "numpy",
+   "triton"
+  ],
+  "nvidia/cuda:12.6.3-runtime-ubuntu24.04": []
+ },
+ "libraries": [
+  {
+   "id": "cupy",
+   "title": "CuPy",
+   "imports": [
+    "cupy",
+    "cupyx"
+   ],
+   "packages": [
+    "cupy",
+    "cupy-cuda*"
+   ],
+   "replace": [
+    "cupy",
+    "cupy-cuda*"
+   ],
+   "cpu": "standin",
+   "standin": "NumPy and SciPy",
+   "gpu": {
+    "packages": [
+     "cupy-cuda12x"
+    ]
+   }
+  },
+  {
+   "id": "numba-cuda",
+   "title": "Numba CUDA kernels",
+   "imports": [
+    "numba.cuda"
+   ],
+   "packages": [
+    "numba-cuda"
+   ],
+   "markers": [
+    "@cuda.jit",
+    "numba.cuda"
+   ],
+   "cpu": "standin",
+   "standin": "Numba's CUDA simulator",
+   "gpu": {
+    "packages": [
+     "numba",
+     "numba-cuda[cu12]"
+    ]
+   }
+  },
+  {
+   "id": "pycuda",
+   "title": "PyCUDA",
+   "imports": [
+    "pycuda"
+   ],
+   "packages": [
+    "pycuda"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "pycuda"
+    ],
+    "note": "PyCUDA is built from source and needs the CUDA compiler: use an image built on a CUDA devel image"
+   }
+  },
+  {
+   "id": "cuda-python",
+   "title": "CUDA Python bindings",
+   "imports": [
+    "cuda.bindings",
+    "cuda.core",
+    "cuda.cuda",
+    "cuda.cudart",
+    "cuda.nvrtc"
+   ],
+   "packages": [
+    "cuda-python",
+    "cuda-bindings",
+    "cuda-core"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "cuda-python"
+    ]
+   }
+  },
+  {
+   "id": "dali",
+   "title": "NVIDIA DALI",
+   "imports": [
+    "nvidia.dali"
+   ],
+   "packages": [
+    "nvidia-dali*"
+   ],
+   "replace": [
+    "nvidia-dali",
+    "nvidia-dali-cuda*"
+   ],
+   "cpu": "standin",
+   "standin": "DALI's CPU operators, and a CPU video reader",
+   "gpu": {
+    "packages": [
+     "nvidia-dali-cuda120"
+    ],
+    "index_url": "https://pypi.nvidia.com"
+   }
+  },
+  {
+   "id": "tensorrt",
+   "title": "TensorRT",
+   "imports": [
+    "tensorrt"
+   ],
+   "packages": [
+    "tensorrt*"
+   ],
+   "replace": [
+    "tensorrt"
+   ],
+   "files": [
+    "*.engine",
+    "*.plan",
+    "*.trt"
+   ],
+   "commands": [
+    "trtexec"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "tensorrt-cu12"
+    ],
+    "index_url": "https://pypi.nvidia.com"
+   }
+  },
+  {
+   "id": "torch-tensorrt",
+   "title": "Torch-TensorRT",
+   "imports": [
+    "torch_tensorrt"
+   ],
+   "packages": [
+    "torch-tensorrt"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "torch-tensorrt"
+    ]
+   }
+  },
+  {
+   "id": "tensorrt-llm",
+   "title": "TensorRT-LLM",
+   "imports": [
+    "tensorrt_llm"
+   ],
+   "packages": [
+    "tensorrt-llm"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "tensorrt-llm"
+    ],
+    "index_url": "https://pypi.nvidia.com"
+   }
+  },
+  {
+   "id": "onnxruntime-gpu",
+   "title": "ONNX Runtime (CUDA)",
+   "uses": [
+    "onnxruntime"
+   ],
+   "packages": [
+    "onnxruntime-gpu"
+   ],
+   "replace": [
+    "onnxruntime"
+   ],
+   "markers": [
+    "CUDAExecutionProvider",
+    "TensorrtExecutionProvider"
+   ],
+   "cpu": "standin",
+   "standin": "the CPU execution provider",
+   "gpu": {
+    "packages": [
+     "onnxruntime-gpu"
+    ]
+   }
+  },
+  {
+   "id": "xformers",
+   "title": "xFormers",
+   "imports": [
+    "xformers"
+   ],
+   "packages": [
+    "xformers"
+   ],
+   "cpu": "standin",
+   "standin": "PyTorch scaled_dot_product_attention",
+   "gpu": {
+    "packages": [
+     "xformers"
+    ]
+   }
+  },
+  {
+   "id": "flash-attn",
+   "title": "FlashAttention",
+   "imports": [
+    "flash_attn"
+   ],
+   "packages": [
+    "flash-attn"
+   ],
+   "cpu": "standin",
+   "standin": "PyTorch scaled_dot_product_attention",
+   "gpu": {
+    "packages": [
+     "flash-attn"
+    ],
+    "hosts": [
+     "github.com",
+     "objects.githubusercontent.com",
+     "release-assets.githubusercontent.com"
+    ],
+    "build_isolation": false,
+    "note": "flash-attn installs a prebuilt wheel only when one matches the image's PyTorch; otherwise it needs the CUDA compiler"
+   }
+  },
+  {
+   "id": "bitsandbytes",
+   "title": "bitsandbytes",
+   "imports": [
+    "bitsandbytes"
+   ],
+   "packages": [
+    "bitsandbytes"
+   ],
+   "cpu": "native",
+   "gpu": {
+    "packages": [
+     "bitsandbytes"
+    ]
+   }
+  },
+  {
+   "id": "triton",
+   "title": "Triton GPU kernels",
+   "imports": [
+    "triton"
+   ],
+   "packages": [
+    "triton"
+   ],
+   "markers": [
+    "@triton.jit"
+   ],
+   "cpu": "standin",
+   "standin": "Triton's interpreter",
+   "gpu": {
+    "packages": [
+     "triton"
+    ]
+   }
+  },
+  {
+   "id": "apex",
+   "title": "NVIDIA Apex",
+   "imports": [
+    "apex"
+   ],
+   "packages": [
+    "apex"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [],
+    "note": "Apex is built from source with the CUDA compiler: use an image that has it"
+   }
+  },
+  {
+   "id": "deepspeed",
+   "title": "DeepSpeed",
+   "imports": [
+    "deepspeed"
+   ],
+   "packages": [
+    "deepspeed"
+   ],
+   "commands": [
+    "deepspeed"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "deepspeed"
+    ]
+   }
+  },
+  {
+   "id": "vllm",
+   "title": "vLLM",
+   "imports": [
+    "vllm"
+   ],
+   "packages": [
+    "vllm"
+   ],
+   "commands": [
+    "vllm"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "vllm"
+    ]
+   }
+  },
+  {
+   "id": "transformer-engine",
+   "title": "Transformer Engine",
+   "imports": [
+    "transformer_engine"
+   ],
+   "packages": [
+    "transformer-engine*"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "transformer-engine[pytorch]"
+    ],
+    "build_isolation": false
+   }
+  },
+  {
+   "id": "mamba-ssm",
+   "title": "Mamba kernels",
+   "imports": [
+    "mamba_ssm",
+    "causal_conv1d"
+   ],
+   "packages": [
+    "mamba-ssm",
+    "causal-conv1d"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "mamba-ssm",
+     "causal-conv1d"
+    ],
+    "hosts": [
+     "github.com",
+     "objects.githubusercontent.com",
+     "release-assets.githubusercontent.com"
+    ],
+    "build_isolation": false
+   }
+  },
+  {
+   "id": "unsloth",
+   "title": "Unsloth",
+   "imports": [
+    "unsloth"
+   ],
+   "packages": [
+    "unsloth"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "unsloth"
+    ]
+   }
+  },
+  {
+   "id": "cudf",
+   "title": "RAPIDS cuDF",
+   "imports": [
+    "cudf",
+    "dask_cudf"
+   ],
+   "packages": [
+    "cudf*",
+    "dask-cudf*"
+   ],
+   "replace": [
+    "cudf"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "cudf-cu12"
+    ],
+    "index_url": "https://pypi.nvidia.com"
+   }
+  },
+  {
+   "id": "cuml",
+   "title": "RAPIDS cuML",
+   "imports": [
+    "cuml"
+   ],
+   "packages": [
+    "cuml*"
+   ],
+   "replace": [
+    "cuml"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "cuml-cu12"
+    ],
+    "index_url": "https://pypi.nvidia.com"
+   }
+  },
+  {
+   "id": "cugraph",
+   "title": "RAPIDS cuGraph",
+   "imports": [
+    "cugraph"
+   ],
+   "packages": [
+    "cugraph*"
+   ],
+   "replace": [
+    "cugraph"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "cugraph-cu12"
+    ],
+    "index_url": "https://pypi.nvidia.com"
+   }
+  },
+  {
+   "id": "cucim",
+   "title": "RAPIDS cuCIM",
+   "imports": [
+    "cucim"
+   ],
+   "packages": [
+    "cucim*"
+   ],
+   "replace": [
+    "cucim"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [
+     "cucim-cu12"
+    ],
+    "index_url": "https://pypi.nvidia.com"
+   }
+  },
+  {
+   "id": "jax-cuda",
+   "title": "JAX (CUDA)",
+   "uses": [
+    "jax"
+   ],
+   "packages": [
+    "jax[cuda*]",
+    "jaxlib[cuda*]",
+    "jax-cuda*"
+   ],
+   "replace": [
+    "jax",
+    "jaxlib"
+   ],
+   "markers": [
+    "jax.devices(\"gpu\")",
+    "jax.devices('gpu')",
+    "jax.devices(\"cuda\")",
+    "jax.devices('cuda')"
+   ],
+   "cpu": "native",
+   "gpu": {
+    "packages": [
+     "jax[cuda12]"
+    ]
+   }
+  },
+  {
+   "id": "tensorflow-gpu",
+   "title": "TensorFlow (GPU)",
+   "uses": [
+    "tensorflow"
+   ],
+   "packages": [
+    "tensorflow[and-cuda]",
+    "tensorflow-gpu"
+   ],
+   "replace": [
+    "tensorflow",
+    "tensorflow-cpu",
+    "tensorflow-gpu"
+   ],
+   "markers": [
+    "list_physical_devices('GPU')",
+    "list_physical_devices(\"GPU\")",
+    "/GPU:0",
+    "/gpu:0"
+   ],
+   "cpu": "native",
+   "gpu": {
+    "packages": [
+     "tensorflow[and-cuda]"
+    ]
+   }
+  },
+  {
+   "id": "torch-cuda-extension",
+   "title": "PyTorch CUDA extensions",
+   "files": [
+    "*.cu",
+    "*.cuh"
+   ],
+   "commands": [
+    "nvcc"
+   ],
+   "markers": [
+    "CUDAExtension",
+    "cuda_sources="
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [],
+    "note": "compiling CUDA code needs the CUDA compiler: use an image built on a CUDA devel image"
+   }
+  },
+  {
+   "id": "mmcv-ops",
+   "title": "MMCV ops",
+   "imports": [
+    "mmcv.ops"
+   ],
+   "packages": [
+    "mmcv-full"
+   ],
+   "cpu": "native",
+   "gpu": {
+    "packages": [
+     "mmcv"
+    ],
+    "note": "mmcv is built from source unless a prebuilt wheel matches the image"
+   }
+  },
+  {
+   "id": "faiss-gpu",
+   "title": "Faiss (GPU)",
+   "uses": [
+    "faiss"
+   ],
+   "packages": [
+    "faiss-gpu*"
+   ],
+   "replace": [
+    "faiss",
+    "faiss-cpu",
+    "faiss-gpu"
+   ],
+   "markers": [
+    "StandardGpuResources",
+    "index_cpu_to_gpu",
+    "index_cpu_to_all_gpus",
+    "GpuIndex"
+   ],
+   "cpu": "standin",
+   "standin": "Faiss CPU indexes",
+   "gpu": {
+    "packages": [
+     "faiss-gpu-cu12"
+    ]
+   }
+  },
+  {
+   "id": "spconv",
+   "title": "spconv",
+   "imports": [
+    "spconv"
+   ],
+   "packages": [
+    "spconv-cu*"
+   ],
+   "replace": [
+    "spconv"
+   ],
+   "cpu": "native",
+   "gpu": {
+    "packages": [
+     "spconv-cu120"
+    ]
+   }
+  },
+  {
+   "id": "warp",
+   "title": "NVIDIA Warp",
+   "uses": [
+    "warp"
+   ],
+   "packages": [
+    "warp-lang"
+   ],
+   "markers": [
+    "wp.init()"
+   ],
+   "cpu": "native",
+   "gpu": {
+    "packages": [
+     "warp-lang"
+    ]
+   }
+  },
+  {
+   "id": "opencv-cuda",
+   "title": "OpenCV CUDA modules",
+   "markers": [
+    "cv2.cuda_GpuMat",
+    "cv2.cuda.GpuMat"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [],
+    "note": "pip's OpenCV has no CUDA modules: use an image with OpenCV built for CUDA"
+   }
+  },
+  {
+   "id": "tiny-cuda-nn",
+   "title": "tiny-cuda-nn",
+   "imports": [
+    "tinycudann"
+   ],
+   "cpu": "none",
+   "gpu": {
+    "packages": [],
+    "note": "tiny-cuda-nn is built from source with the CUDA compiler: use an image that has it"
+   }
+  },
+  {
+   "id": "nvml",
+   "title": "NVML (nvidia-ml-py)",
+   "imports": [
+    "pynvml"
+   ],
+   "packages": [
+    "nvidia-ml-py",
+    "pynvml"
+   ],
+   "cpu": "standin",
+   "standin": "the emulated device",
+   "gpu": {
+    "packages": [
+     "nvidia-ml-py"
+    ]
+   }
+  }
+ ]
+}

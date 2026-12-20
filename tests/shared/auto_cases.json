@@ -1,0 +1,1405 @@
+{
+ "note": "Shared Auto cases. The Pogoro coordinator and the Python, Node and Rust SDKs carry a copy and must give the same plans.",
+ "cases": [
+  {
+   "name": "empty shell line uses the default runtime and base size",
+   "facts": {
+    "command": "echo hello",
+    "default_runtime": "python"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "node default runtime for an unknown command",
+   "facts": {
+    "command": "ls -la",
+    "default_runtime": "node"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "node",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "python script by name",
+   "facts": {
+    "command": "python main.py"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "python3.12 binary",
+   "facts": {
+    "command": "/usr/bin/python3.12 -u job.py"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "node script",
+   "facts": {
+    "command": "node index.js"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "node",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "npm start",
+   "facts": {
+    "command": "npm start",
+    "default_runtime": "python"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "node",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "inline pandas import picks data science",
+   "facts": {
+    "command": "python -c 'import pandas as pd; print(pd.__version__)'"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "datascience",
+    "cpu": 2,
+    "ram_mb": 4096,
+    "reasons": [
+     "data_science"
+    ],
+    "problems": [],
+    "install": [
+     "pandas"
+    ]
+   }
+  },
+  {
+   "name": "import list with dotted names",
+   "facts": {
+    "command": "python run.py",
+    "texts": {
+     "run.py": "import os, numpy.linalg as la\nfrom scipy import stats\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "datascience",
+    "cpu": 2,
+    "ram_mb": 4096,
+    "reasons": [
+     "data_science"
+    ],
+    "problems": [],
+    "install": [
+     "numpy",
+     "scipy"
+    ]
+   }
+  },
+  {
+   "name": "data science with explicit packages stays on python and installs",
+   "facts": {
+    "command": "python fit.py",
+    "packages": [
+     "numpy",
+     "scikit-learn>=1.5"
+    ]
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 2,
+    "ram_mb": 4096,
+    "reasons": [
+     "data_science"
+    ],
+    "problems": [],
+    "install": [
+     "numpy",
+     "scikit-learn"
+    ]
+   }
+  },
+  {
+   "name": "requirements file names scikit-learn",
+   "facts": {
+    "command": "python train.py",
+    "files": [
+     {
+      "path": "train.py",
+      "size": 2048
+     },
+     {
+      "path": "requirements.txt",
+      "size": 40
+     }
+    ],
+    "texts": {
+     "requirements.txt": "# deps\nscikit-learn==1.5\n-r other.txt\nrequests\n",
+     "train.py": "import sklearn\n"
+    },
+    "installs": true
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 2,
+    "ram_mb": 4096,
+    "reasons": [
+     "data_science"
+    ],
+    "problems": [],
+    "install": [
+     "scikit-learn"
+    ]
+   }
+  },
+  {
+   "name": "torch on cpu picks the pytorch image, cpu sized",
+   "facts": {
+    "command": "python train.py",
+    "texts": {
+     "train.py": "import torch\nx = torch.zeros(3)\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "pytorch",
+    "cpu": 4,
+    "ram_mb": 8192,
+    "reasons": [
+     "torch",
+     "ml"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "torch with cuda picks gpu.s",
+   "facts": {
+    "command": "python train.py",
+    "texts": {
+     "train.py": "import torch\nmodel.to('cuda')\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "pytorch",
+    "gpu_class": "gpu.s",
+    "reasons": [
+     "gpu",
+     "torch"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "cuda device string with index",
+   "facts": {
+    "command": "python -c \"import torch; torch.zeros(1, device='cuda:0')\""
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "pytorch",
+    "gpu_class": "gpu.s",
+    "reasons": [
+     "gpu",
+     "torch"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "nvidia-smi picks the cuda image",
+   "facts": {
+    "command": "nvidia-smi",
+    "default_runtime": "python"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "cuda",
+    "gpu_class": "gpu.s",
+    "reasons": [
+     "gpu"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "cupy package means gpu but packages need network",
+   "facts": {
+    "command": "python k.py",
+    "packages": [
+     "cupy-cuda12x"
+    ]
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": [
+     "gpu_needs_network"
+    ]
+   }
+  },
+  {
+   "name": "jax cuda extra with packages",
+   "facts": {
+    "command": "python k.py",
+    "packages": [
+     "jax[cuda12]"
+    ]
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 4,
+    "ram_mb": 8192,
+    "reasons": [
+     "ml"
+    ],
+    "problems": [
+     "gpu_needs_network"
+    ]
+   }
+  },
+  {
+   "name": "cuda code with no published gpu price stays on cpu",
+   "facts": {
+    "command": "python train.py",
+    "texts": {
+     "train.py": "import torch\nnet.cuda()\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [],
+   "want": {
+    "runtime": "pytorch",
+    "cpu": 4,
+    "ram_mb": 8192,
+    "reasons": [
+     "torch",
+     "ml"
+    ],
+    "problems": [
+     "gpu_unpriced"
+    ]
+   }
+  },
+  {
+   "name": "cheapest gpu class when gpu.s is missing",
+   "facts": {
+    "command": "nvidia-smi"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.l",
+     "price_per_tick_micros": 2000
+    },
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    }
+   ],
+   "want": {
+    "runtime": "cuda",
+    "gpu_class": "gpu.m",
+    "reasons": [
+     "gpu"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "gpu tie on price goes by name",
+   "facts": {
+    "command": "nvidia-smi"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.z",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    }
+   ],
+   "want": {
+    "runtime": "cuda",
+    "gpu_class": "gpu.m",
+    "reasons": [
+     "gpu"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "multiprocessing asks for more cpus",
+   "facts": {
+    "command": "python p.py",
+    "texts": {
+     "p.py": "from multiprocessing import Pool\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 4,
+    "ram_mb": 4096,
+    "reasons": [
+     "parallel"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "make -j is parallel",
+   "facts": {
+    "command": "make -j8 all",
+    "default_runtime": "python"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 4,
+    "ram_mb": 4096,
+    "reasons": [
+     "parallel"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "node worker threads",
+   "facts": {
+    "command": "node w.mjs",
+    "texts": {
+     "w.mjs": "import { Worker } from 'node:worker_threads'\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "node",
+    "cpu": 4,
+    "ram_mb": 4096,
+    "reasons": [
+     "parallel"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "tensorflow on cpu",
+   "facts": {
+    "command": "python t.py",
+    "texts": {
+     "t.py": "import tensorflow as tf\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 4,
+    "ram_mb": 8192,
+    "reasons": [
+     "ml"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "input files raise memory",
+   "facts": {
+    "command": "python a.py",
+    "files": [
+     {
+      "path": "a.py",
+      "size": 100
+     },
+     {
+      "path": "data.csv",
+      "size": 3221225472
+     }
+    ]
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 7232,
+    "reasons": [
+     "data"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "data bytes raise memory",
+   "facts": {
+    "command": "python a.py",
+    "data_bytes": 1572864000
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 4032,
+    "reasons": [
+     "data"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "data beyond the largest size is capped and flagged",
+   "facts": {
+    "command": "python a.py",
+    "data_bytes": 42949672960
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 32768,
+    "reasons": [
+     "data",
+     "ram_capped"
+    ],
+    "problems": [
+     "data_exceeds_max_ram"
+    ]
+   }
+  },
+  {
+   "name": "cpu cap from small bounds",
+   "facts": {
+    "command": "python t.py",
+    "texts": {
+     "t.py": "import torch\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 2,
+    "min_ram_mb": 512,
+    "max_ram_mb": 4096,
+    "ram_step_mb": 256
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "pytorch",
+    "cpu": 2,
+    "ram_mb": 4096,
+    "reasons": [
+     "torch",
+     "ml",
+     "cpu_capped",
+     "ram_capped"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "ram rounds up to the step",
+   "facts": {
+    "command": "python a.py",
+    "data_bytes": 1000000000
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 256
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 3072,
+    "reasons": [
+     "data"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "min ram above the base",
+   "facts": {
+    "command": "echo hi"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 3000,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 3008,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "relative import is ignored",
+   "facts": {
+    "command": "python m.py",
+    "texts": {
+     "m.py": "from . import numpy\nfrom .pandas import x\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "upper case is read the same",
+   "facts": {
+    "command": "PYTHON RUN.PY",
+    "texts": {
+     "RUN.PY": "IMPORT NUMPY\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "datascience",
+    "cpu": 2,
+    "ram_mb": 4096,
+    "reasons": [
+     "data_science"
+    ],
+    "problems": [],
+    "install": [
+     "numpy"
+    ]
+   }
+  },
+  {
+   "name": "files only decide the language",
+   "facts": {
+    "command": "sh start.sh",
+    "files": [
+     {
+      "path": "src/app.ts",
+      "size": 10
+     }
+    ]
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "node",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "python files win over node files",
+   "facts": {
+    "command": "bash run.sh",
+    "files": [
+     {
+      "path": "index.js",
+      "size": 10
+     },
+     {
+      "path": "tool/setup.py",
+      "size": 10
+     }
+    ]
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "python-dotenv is not python",
+   "facts": {
+    "command": "python-dotenv run",
+    "default_runtime": "node"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "node",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "empty default runtime falls back to python",
+   "facts": {
+    "command": "true"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "dali import picks a gpu (cuda_libs.json)",
+   "facts": {
+    "command": "python video.py",
+    "texts": {
+     "video.py": "from nvidia.dali import pipeline_def, fn\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "pytorch",
+    "gpu_class": "gpu.s",
+    "reasons": [
+     "gpu"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "a .cu file picks a gpu (cuda_libs.json)",
+   "facts": {
+    "command": "make",
+    "files": [
+     {
+      "path": "kernels/add.cu",
+      "size": 400
+     }
+    ]
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "cuda",
+    "gpu_class": "gpu.s",
+    "reasons": [
+     "gpu"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "onnx runtime with the cuda provider picks a gpu",
+   "facts": {
+    "command": "python infer.py",
+    "texts": {
+     "infer.py": "import onnxruntime as ort\ns = ort.InferenceSession('m.onnx', providers=['CUDAExecutionProvider'])\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "pytorch",
+    "gpu_class": "gpu.s",
+    "reasons": [
+     "gpu"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "onnx runtime alone stays on cpus",
+   "facts": {
+    "command": "python infer.py",
+    "texts": {
+     "infer.py": "import onnxruntime as ort\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": []
+   }
+  },
+  {
+   "name": "tensorflow alone stays on cpus",
+   "facts": {
+    "command": "python fit.py",
+    "texts": {
+     "fit.py": "import tensorflow as tf\n"
+    }
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 4,
+    "ram_mb": 8192,
+    "reasons": [
+     "ml"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "tensorrt engine file picks a gpu",
+   "facts": {
+    "command": "trtexec --loadEngine=model.engine"
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "cuda",
+    "gpu_class": "gpu.s",
+    "reasons": [
+     "gpu"
+    ],
+    "problems": []
+   }
+  },
+  {
+   "name": "xformers package means gpu but packages need network",
+   "facts": {
+    "command": "python gen.py",
+    "packages": [
+     "xformers"
+    ]
+   },
+   "bounds": {
+    "max_cpu": 8,
+    "min_ram_mb": 512,
+    "max_ram_mb": 32768,
+    "ram_step_mb": 64
+   },
+   "gpu_classes": [
+    {
+     "name": "gpu.m",
+     "price_per_tick_micros": 900
+    },
+    {
+     "name": "gpu.s",
+     "price_per_tick_micros": 500
+    }
+   ],
+   "want": {
+    "runtime": "python",
+    "cpu": 1,
+    "ram_mb": 2048,
+    "reasons": [],
+    "problems": [
+     "gpu_needs_network"
+    ]
+   }
+  }
+ ]
+}

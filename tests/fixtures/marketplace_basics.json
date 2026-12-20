@@ -1,0 +1,75 @@
+[
+  {
+    "method": "GET",
+    "path": "/v1/marketplace/tools?q=batch&limit=1",
+    "status": 200,
+    "body": {
+      "tools": [
+        {
+          "id": "33333333-0000-4000-8000-000000000001",
+          "name": "pogoro/batch",
+          "publisher_id": "44444444-0000-4000-8000-000000000001",
+          "namespace": "pogoro",
+          "status": "published",
+          "install_count": 3,
+          "created_at": "2026-11-20T10:00:00Z",
+          "latest_version": "0.1.0"
+        }
+      ],
+      "next_cursor": "c1"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/v1/marketplace/tools?q=batch&limit=1&cursor=c1",
+    "status": 200,
+    "body": {
+      "tools": []
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/v1/marketplace/tools/pogoro%2Fbatch",
+    "status": 200,
+    "body": {
+      "tool": {
+        "id": "33333333-0000-4000-8000-000000000001",
+        "name": "pogoro/batch",
+        "publisher_id": "44444444-0000-4000-8000-000000000001",
+        "namespace": "pogoro",
+        "status": "published",
+        "install_count": 3,
+        "created_at": "2026-11-20T10:00:00Z"
+      },
+      "versions": [],
+      "rating": {
+        "review_count": 0,
+        "min_reviews": 3,
+        "average": null
+      }
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/v1/marketplace/tools/pogoro%2Fbatch/versions/0.1.0/download?platform=linux-amd64",
+    "status": 200,
+    "body": {
+      "url": "https://storage.example/x",
+      "sha256": "abc",
+      "size": 10,
+      "expires_at": "2026-11-20T10:05:00Z"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/v1/marketplace/tools/nope",
+    "status": 404,
+    "body": {
+      "error": {
+        "code": "not_found",
+        "message": "no such tool",
+        "details": {}
+      }
+    }
+  }
+]

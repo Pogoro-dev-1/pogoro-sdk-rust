@@ -4,7 +4,12 @@ The Rust SDK for Pogoro. Run a command on a remote CPU or GPU with one call:
 no image to pick, no container to build, no polling loop to write. Blocking by
 default, with an async client behind a feature; built on `reqwest` (rustls, no
 OpenSSL) and `serde`. It is published to crates.io as
-[`pogoro`](https://crates.io/crates/pogoro).
+[`pogoro`](https://crates.io/crates/pogoro); the API docs are on
+[docs.rs](https://docs.rs/pogoro).
+
+The *coordinator* is the Pogoro server this client talks to
+(`https://pogoro.net` unless you point it elsewhere): it takes your jobs,
+picks the hosts that run them, and keeps their logs, costs and artifacts.
 
 ## Install
 
@@ -32,10 +37,9 @@ pogoro = { version = "0.4", default-features = false, features = ["async", "rust
 Both clients share one implementation, so they send the same requests and
 follow the same rules (retries, idempotency keys, GPU fallback, setup jobs).
 With neither TLS feature only plain `http://` works (a test server on this
-machine). The oldest Rust it builds with is 1.70 (`rust-version` in
-`Cargo.toml`); there, older `serde` and `serde_json` releases may be needed
-(`cargo update -p serde --precise 1.0.210` and `-p serde_json --precise
-1.0.128`).
+machine). It needs Rust 1.88 or newer (`rust-version` in `Cargo.toml`): the
+newest releases of its dependencies (`icu_*` 2.x, through `url`) need it, and
+CI builds with exactly that version.
 
 ## Sign in
 
@@ -56,11 +60,14 @@ export PGR_API_KEY=<your API key>
 directly. `Client` is `Send + Sync` and cheap to clone (clones share one
 connection pool). Plain `http://` is refused except to this machine, because the key
 goes with every request (`.allow_insecure(true)` on the builder for a test
-server). The client's `Debug` output never shows the key. `c.whoami()` checks it.
+server). For the same reason the client never follows a redirect: a 3xx fails
+with code `redirect_refused`, naming where it pointed, so point the client at
+the final URL. The client's `Debug` output never shows the key, and neither
+does an `Error`. `c.whoami()` checks it.
 
 ## Run a command
 
-```rust
+```rust,no_run
 use pogoro::{Client, InvokeOptions, JobSpec};
 
 let c = Client::from_env()?;
@@ -69,6 +76,7 @@ println!("{}", r.output);          // 42
 println!("{:?}", r.exit_code());   // Some(0)
 println!("{}", pogoro::format_usd(r.cost_micros()));
 let r = r.error_for_status()?;     // an error unless the job succeeded
+# Ok::<(), pogoro::Error>(())
 ```
 
 `invoke` submits the job, reads its logs as they come, waits and returns an
@@ -253,6 +261,25 @@ found (`detect_files` reads files from disk), and `cuda_libs::table()` lists
 every library. With `.auto()`, code using a library that only runs with CUDA
 gets a GPU class.
 
+**Setup jobs.** A GPU job's packages are installed by a setup job, a CPU job
+that runs first and saves them as two artifacts named `pgr-pkgs-<hash>-part0`
+and `-part1` in the job's project (the hash covers the image, architecture,
+packages and index URLs); the GPU job waits for it (`after`) and unpacks them.
+The next GPU job with the same packages reuses those artifacts, with no setup
+job.
+
+- The setup job is sent with the submit's idempotency key plus `:setup`, so a
+  retried submit finds the same one. Jobs of one `run_many` (or calls on one
+  client) that need the same packages while it runs share it.
+- It is cancelled when the submit that started it fails for good (a refused
+  GPU job, an error), but not while another job waits on it, and not while
+  `run_many` waits out a key's limit of jobs at once.
+- **Trust:** the artifacts are reused by name. Anyone who can write artifacts
+  in that project (any API key of the account with the `artifacts` scope)
+  could put other files under those names, and the next GPU job would unpack
+  and run them. Keep a project's write access to people and keys you trust,
+  or give GPU jobs with packages a project of their own.
+
 ## Parallel jobs
 
 ```rust,no_run
@@ -277,7 +304,13 @@ let results = c.run_many(&specs, RunManyOptions { parallel: 10, max_cost_usd: So
 
 Results come back in the order given. Each spec carries its own settings. A
 failed job is a result like any other. If the API key is at its limit of jobs
-at once, `run_many` waits for one to finish instead of failing.
+at once, `run_many` waits for one to finish instead of failing. A submit or
+job read that fails for a passing reason (a connection error, 429, 5xx) is
+tried again, with the same key, for up to `timeout`; it neither fails the item
+nor cancels the others. An error that does not pass (an invalid spec, a 401,
+a job that waited past `timeout`) fails that item, and `run_many` then starts
+nothing more and cancels the jobs still running (`run_many_settled` records it
+and carries on).
 
 ## Split jobs
 
@@ -435,16 +468,22 @@ and `submit_files` returns once the host has them.
 The default stays `Transfer::Store`, and without the feature `Relay` is
 refused and `Auto` uses the store.
 
-- **Privacy.** The SDK dials only relays named on the coordinator's signed
-  relay list (an ed25519 signature checked here, with the keys from
-  `TransferOptions::relay_public_keys` or `PGR_RELAY_TICKET_PUBLIC_KEYS` when
-  set, else the ones the server names), by name, never an IP address, and
-  checks each relay's TLS 1.3 key against the SHA-256 pin on that list. You
-  never learn the host's address and the host never learns yours.
+- **Who you trust.** Relayed transfer protects your files from the relays,
+  not from the coordinator. The coordinator names the host's key (`peer_key`)
+  and, unless you pin them, the keys its relay list is checked with; a
+  coordinator that lied could point the stream at a host of its choosing. The
+  list's signature adds trust only when you pin the relay ticket keys yourself
+  (`TransferOptions::relay_public_keys` or `PGR_RELAY_TICKET_PUBLIC_KEYS`,
+  from a source you trust); otherwise it checks the list against keys from
+  the same answer.
+- **Relays.** The SDK dials only relays named on that signed list, by name,
+  never an IP address, and checks each relay's TLS 1.3 key against the
+  SHA-256 pin on the list. You never learn the host's address and the host
+  never learns yours.
 - **Encryption.** Inside the relay, the SDK and the host run a Noise
   `KK_25519_AESGCM_SHA256` handshake: your side with an X25519 key made for
   this job only (sent with the submit as `relay_client_key`, so no host can
-  link two of your jobs), the host's side with the key the coordinator pins.
+  link two of your jobs), the host's side with the key the coordinator names.
   Relays see ciphertext, sizes and timing only.
 - **The send.** Files go in 4 MiB chunks with offsets; a dropped link resumes
   on a new ticket where the host's acknowledgements stopped. The host checks
@@ -454,6 +493,11 @@ refused and `Auto` uses the store.
   are ranked by TCP connect time; each is tried twice per round, three
   rounds. Each fallback is reported to the coordinator
   (`POST /v1/jobs/{id}/transfer`, metrics only).
+- **How long it waits.** The send waits for a host to take the job and join
+  a relay for at most `ClientBuilder::relay_wait` (default: the job's
+  `timeout_s` plus 10 minutes, else 1 hour); then durable inputs are left to
+  the store copy and direct ones fail. A stream that is moving is not cut,
+  but each read or write on it times out after 120 s idle.
 - **`InputsMode`.** `Durable` (default) also uploads a store copy at the same
   time, which the host takes if no relay can carry the files. `Direct` sends
   them only through the relay: the job then fails `inputs_unavailable`
@@ -521,7 +565,13 @@ println!("{}", job.replayed);   // true when this key had already made this job
   submits nothing.
 - A refused submit (a 4xx) is not kept, so its key can be used again.
 - When a GPU submit is refused and the job goes to CPUs, the CPU job is sent
-  with the key plus `:cpu`.
+  with the same key (a refused submit stores nothing). If the GPU submit
+  answers `idempotency_key_reused` (an earlier try with this key already went
+  to CPUs), the CPU job is sent with the key, which replays it; if that is
+  refused too, the first error is returned. (Before 0.4.2 the CPU job had the
+  key plus `:cpu`; `fallback_idempotency_key` is deprecated.)
+- A GPU job's setup job (see Libraries that need CUDA) has the key plus
+  `:setup`, hashed down when that would pass 128 characters.
 - In `run_many`, give each spec its own key (the same key on two specs is
   refused); a spec without one gets a random key, kept while it waits out a
   key limit.
@@ -562,11 +612,15 @@ cost nothing). It is the figure `pgr run` and the desktop app show; the bill can
 differ from it by at most one 30-second tick, and the account's billing
 (`billing()`) is the record.
 
-```rust
+```rust,no_run
+# use pogoro::{Client, InvokeOptions, JobSpec};
+# let c = Client::from_env()?;
+# let spec = JobSpec::shell("python train.py");
 let r = c.invoke(&spec, InvokeOptions { max_cost_usd: Some(0.5), ..Default::default() })?;
 let s = c.spend(20)?;            // the newest 20 jobs
 println!("{}", s.total_usd());
 let b = c.billing()?;            // plan, balance, this month (a signed-in person only)
+# Ok::<(), pogoro::Error>(())
 ```
 
 `max_cost_usd` is checked each time the job is read, so a fast-growing job
@@ -575,8 +629,18 @@ can pass it by one read's worth before it is cancelled; the error code is
 
 ## Timeouts, cancels and failures
 
-- `invoke` cancels the job when the wait times out (`wait_timeout`) or passes
-  `max_cost_usd`. Cancelling a job that already finished is not an error.
+- `invoke` and `follow` cancel the job when the wait times out
+  (`wait_timeout`) or passes `max_cost_usd`, and only then. Cancelling a job
+  that already finished is not an error.
+- The wait is `InvokeOptions::timeout`, **600 s by default, queueing
+  included, whatever the job's own `timeout_s`**: for a job that may run
+  longer, set it (to `timeout_s` plus the time it may queue), or the job is
+  cancelled at 10 minutes. `run_many`'s `timeout` (default 1 hour) is the same
+  per job.
+- A job read that fails for a passing reason (a connection error, a 429, a
+  5xx, such as during a deploy) does not end the wait: it is tried again with
+  backoff until the timeout. A 401, 403 or 404 ends it at once and leaves the
+  job running.
 - A failed job is returned, not an error: check `r.ok()` or call
   `r.error_for_status()`. `r.output` keeps the last 1 MiB
   (`max_output_bytes`); `r.truncated` says when it was cut.
@@ -589,7 +653,8 @@ can pass it by one read's worth before it is cancelled; the error code is
   up). Neither is billed.
 - Reads are retried on 429, 502, 503 and 504 and on connection errors, with
   backoff from `retry_base` (0.5 s) capped at `retry_max` (10 s), honouring
-  `Retry-After`. Submits are retried the same way (and on 500), with one
+  `Retry-After` up to `retry_max` (a negative, unparseable or out-of-range
+  value is ignored). Submits are retried the same way (and on 500), with one
   idempotency key for all tries, so a retry never starts the job twice (see
   Retry-safe submits). Other writes are retried only on 429. A 429 for a limit
   (`key_limit_reached`, `quota_exceeded`) is not retried.
@@ -607,17 +672,17 @@ Every failure is a `pogoro::Error` with `status` (0 for client-side),
 `build_failed`; `invoke_json` with `decode` when the output is not the JSON
 asked for.
 
-## Moving from the old SDK
-
-The crate and library are now `pogoro`; the old environment variable prefix
-and settings folder are gone (use `PGR_...` and `pgr login`). `Client::new`, `Client::builder`,
-`run(image, command, options)`, `wait`, `logs` and the artifact calls are
-unchanged.
-
 ## Also here
 
-Artifacts (`upload_artifact`, `find_artifact`, `download_artifact` through
-presigned URLs, which never receive your key) and `default_project_id`.
+Artifacts (`upload_artifact`, `find_artifact`, `download_artifact`, and
+`download_artifact_to(id, path)`, which streams the file to disk instead of
+memory) and `default_project_id`. Artifact bytes go to and from presigned
+storage URLs, which never receive your key and must be `https://` (plain
+http only to this machine, or with `allow_insecure`). A transfer has no total
+time limit: a download fails when no byte arrives for
+`ClientBuilder::transfer_timeout` (60 s), and an upload may take that long
+plus a second per 64 KiB. A storage error keeps only the store's error code
+and message.
 
 When Pogoro advertises uploads in parts (`multipart_above_bytes` in the
 artifact create answer) and the data is larger, `upload_artifact` sends it in
@@ -639,14 +704,23 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --test programs -- --ignored   # builds a real Linux program; needs the musl target, cargo-zigbuild or cross
 ```
 
-`tests/fixtures` holds the shared contract fixtures, copied from
-pogoro-sdk-python's `tests/fixtures`; keep them in step. The CUDA fallback
-(`accel_shim.b64` and `accel_shim.json`) and the CUDA library table
-(`cuda_libs.json`) are copied from pogoro-sdk-python's `tests/shared` into
-both `src/` and `tests/shared/`, and `gpu_setup.json` and `auto_cases.json`
-into `tests/shared/`; after a change there, run its `scripts/accel-shim.py`
-and copy them again. Tests check every copy. The tests use a
-loopback server and need no network beyond the first dependency fetch.
+The tests use a loopback server and need no network beyond the first
+dependency fetch. `tests/fixtures` and `tests/shared` hold contract fixtures
+shared by the SDKs; the CUDA fallback (`src/accel_shim.b64`,
+`src/accel_shim.json`) and the CUDA library table (`src/cuda_libs.json`) come
+from the Python SDK, whose source is public at
+[pogoro-sdk-python](https://github.com/Pogoro-dev-1/pogoro-sdk-python). There,
+`pogoro/accel.py` is the fallback, `pogoro/cuda_libs.json` the table and
+`pogoro/gpu_setup.py` the setup job; its `scripts/accel-shim.py` writes them
+to its `tests/shared`, and they are copied from there into this crate's
+`src/` and `tests/shared/`. Do not edit them here; the tests check that every
+copy matches.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability, what the
+SDK protects and what it trusts. [CONTRIBUTING.md](CONTRIBUTING.md) says how
+to build, test and send a change.
 
 ## License
 

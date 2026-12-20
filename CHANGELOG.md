@@ -1,5 +1,112 @@
 # Changelog
 
+## 0.4.2 (unreleased)
+
+### Security
+
+- The coordinator client no longer follows redirects. A 3xx fails with code
+  `redirect_refused` and names only the host it pointed to, so the API key
+  can't be sent anywhere else.
+- Presigned storage URLs must be `https://`. Plain http is allowed only to
+  this machine or with `allow_insecure`; otherwise the call fails with code
+  `insecure_url`. These URLs still never get the API key, and a redirect from
+  one is followed only to https.
+- A storage error keeps only the S3 `<Code>` and `<Message>`. An S3 error
+  body can also name the access key and the string that was signed.
+- `#![forbid(unsafe_code)]`.
+- New `SECURITY.md`, which covers reporting, scope and the trust model.
+  The README now says plainly what relayed transfer protects against. It
+  protects against relays, not the coordinator, which names the host's key.
+  The signature on the relay list adds trust only when you pin the relay
+  ticket keys yourself.
+- The README warns about package reuse. A GPU job's packages are reused by
+  artifact name, so anyone who can write artifacts in the project could
+  replace them.
+
+### Fixed
+
+- **`Retry-After`:**
+  - The wait is capped at `retry_max`.
+  - Negative, NaN, infinite and unparseable values are ignored.
+  - A huge value such as `1e20` used to panic in `Duration::from_secs_f64`.
+    It now waits `retry_max`.
+- **Polling during `invoke`, `follow` and `run_many`:**
+  - A failed job read used to cancel the job. That covered connection
+    errors, 429 and 5xx past the request's own retries, which happen during
+    a deploy, for example.
+  - Such a read is now retried with backoff until the wait's timeout. Only
+    `wait_timeout` (and the cost limit, as before) cancels.
+  - 401, 403 and 404 return at once and leave the job running.
+  - `run_many` also retries a submit that fails this way, with the same key,
+    for up to its `timeout`. So one passing error no longer fails the batch
+    or cancels its other jobs.
+- **Setup jobs:**
+  - They are now sent with the key `<submit key>:setup`, so a retried submit
+    finds the same setup job instead of starting a second one. They used to
+    get a random key.
+  - Items of one `run_many`, or calls on one client, that need the same
+    packages share one setup job.
+  - A setup job is cancelled when the submit that started it fails for good,
+    on every path (the CPU fallback, `submit` errors, the auto path). It is
+    never cancelled while another job waits on it, or while `run_many`
+    waits out a concurrency limit.
+- **The CPU fallback** is sent with the submit's own key. A refused submit
+  stores nothing, so the key is free.
+  - A GPU submit that answers `idempotency_key_reused` now tries the CPU
+    body with the key. That replays the CPU job an earlier try made.
+  - If the CPU body is refused as reused too, the first error is returned.
+- **Presigned transfers:**
+  - They used the API client's 30 s total timeout, so a large artifact could
+    not be moved at all.
+  - They now go through their own HTTP client. Downloads have an idle
+    timeout, `ClientBuilder::transfer_timeout` (default 60 s), and no total
+    limit. An upload may take that long plus one second per 64 KiB.
+  - Bodies are no longer copied for each try or each part.
+- **`AsyncClient`** now reads and hashes files (`submit_files`, relayed
+  sends) on tokio's blocking pool instead of on the runtime's threads.
+- **Relayed sends** now wait for a host for at most
+  `ClientBuilder::relay_wait`. The default is the job's `timeout_s` plus 10
+  minutes, or 1 hour without one. They used to poll for as long as the job
+  stayed queued.
+- **Stored inputs:** when the artifact list gives a stored input's digest
+  (`submit_files`, `run_binary`), the digest must match before the file is
+  reused.
+
+### Added
+
+- `download_artifact_to(id, path)` on both clients. It streams the file to
+  disk through a `.part` file, renamed when complete and removed on failure.
+- `ClientBuilder::transfer_timeout`, `ClientBuilder::relay_wait` and
+  `ClientBuilder::print_estimates(false)`, which stops auto estimates from
+  being printed to stderr.
+- The README's examples compile as doctests.
+- `CONTRIBUTING.md`, CI (tests on Linux and macOS for each feature set,
+  clippy, docs, MSRV, cargo-audit) and Dependabot.
+- docs.rs builds with all features.
+
+### Changed
+
+- `rust-version` is now 1.88. That is what a fresh build needs (`icu_*` 2.x,
+  through `url`). The old 1.70 only held with old dependency pins.
+- The `async` feature turns on tokio's `rt` and `io-util`.
+- `fallback_idempotency_key` is deprecated, because the CPU fallback no
+  longer uses it.
+- The README now documents that `InvokeOptions::timeout` (600 s) is the
+  whole wait and does not follow the job's `timeout_s`.
+
+### Deferred to 0.5
+
+- Making that default follow `timeout_s` changes behaviour, so it waits for
+  0.5.
+- The following break the API, so they wait for 0.5 too:
+  - `#[non_exhaustive]` on the public structs and enums.
+  - Typed error codes and an `Error::is_retryable`.
+  - Typed answers in place of `serde_json::Value`.
+  - Removing `fallback_idempotency_key`.
+- A rustls feature with the platform's root certificates.
+- GPU refusals are recognised by their message. That needs a stable error
+  code from the server first.
+
 ## 0.4.1 (2026-12-20)
 
 - Public source release; docs reworded; LICENSE file (Apache-2.0).
@@ -155,70 +262,8 @@
   Triton, ONNX Runtime, DALI, xFormers, FlashAttention, Faiss, NVML and
   `nvidia-smi`), copied from pogoro-sdk-python.
 
-## 0.3.0 (unreleased)
+## Before 0.4.0
 
-- GPU mode: `JobSpec::gpu_enabled(true)`, or for every job from a client
-  `ClientBuilder::gpu_enabled(true)` (default from `PGR_GPU_ENABLED`; read it
-  with `Client::gpu_enabled()`), runs a job on a GPU when one fits and
-  otherwise on CPUs with its GPU code still working (no GPU price, packages to
-  install, or a GPU submit refused for a GPU reason). `Job::fallback` says
-  why. A spec's own setting wins, so `gpu_enabled(false)` turns it off for one
-  job; with `gpu(..)` it is a plain GPU job. `JobSpec::emulate_gpu(true)`
-  always uses CPUs (an error with a GPU named). `gpu(..)` is unchanged.
-- The CPU side is the CUDA fallback (the Python SDK's `pogoro.accel`, which the
-  job writes and loads as `sitecustomize.py`): `.cuda()`, CUDA autocast and
-  `torch.cuda` work on the CPU. A fallback job gets 4 CPUs and 8 GiB unless
-  sized. With `.auto()`, CUDA code that gets no GPU falls back too (reason
-  `cuda_fallback`). `accel_env()` is the job environment that turns it on.
-- New runtime `pytorch-cpu`: the `pytorch` image on CPUs.
-- Parallel jobs: `Client::run_many` and `Client::run_many_settled` with
-  `RunManyOptions` (`parallel`, default 4; a total `max_cost_usd` that stops
-  the rest and cancels the running ones; `job_max_cost_usd`, `timeout`,
-  `max_output_bytes`, `on_done`, `on_estimate`), on std threads, results in
-  order, waiting out an API key's limit of jobs at once.
-- API key limits: `Error::key_limit()` for 429 `key_limit_reached` (the limit
-  name from `error.limit` or `details.limit`); 429 `key_limit_reached` and
-  `quota_exceeded` are no longer retried. `key_usage`, `list_keys`,
-  `create_key` (scopes default to `DEFAULT_KEY_SCOPES`: jobs:read, jobs:write,
-  artifacts, secrets), `update_key`, `delete_key` with `KeyLimits`.
-- The CUDA fallback is pinned in `src/accel_shim.b64` and `accel_shim.json`,
-  copied from pogoro-sdk-python; a test checks them.
-
-## 0.2.0 (unreleased)
-
-- Auto job size: `JobSpec::auto()` picks the runtime, `cpu`, `ram_mb` and, for
-  CUDA code, a GPU class from the command, packages, `source(...)` and
-  `data_bytes(...)`, filling only what the spec left unset. The pick and its
-  price, from the public `GET /v1/job-size`, are shown before anything is sent:
-  printed to stderr by default, or handed to `InvokeOptions::on_estimate` /
-  `Client::submit_with`, which can return false to send nothing.
-  `Client::plan` shows the pick without sending. Same rules as the desktop app
-  and the Python and Node SDKs (`tests/shared/auto_cases.json`).
-- The crate and library are now `pogoro`. The old crate name, environment
-  prefix and settings folder are gone, matching the hard cut in the Pogoro
-  server and CLI.
-- `Client::from_env()` finds the server and key from `PGR_SERVER` and
-  `PGR_API_KEY` (or `PGR_TOKEN`), then the CLI's saved
-  sign-in (`~/.pogoro/config.json`) for its own server. Plain `http://` is refused except to loopback
-  (`allow_insecure`).
-- `JobSpec` and runtimes instead of images: `ubuntu` (default), `python`,
-  `python-3.12`, `python-3.13`, `datascience`, `node`, `cuda`, `pytorch`.
-  Packages install from PyPI or npm with registry-only network; `Gpu` picks a
-  GPU class and a CUDA runtime. No more `alpine:3` in examples.
-- `submit`, `invoke` and `follow`: run, read logs, wait and return output and
-  cost, cancelling on timeout or `max_cost_usd`. `wait_with` adds a cost limit
-  and a per-poll callback to `wait`.
-- Costs: `Job::cost_micros`, `cost_usd`, `format_usd`, `spend`, `billing`;
-  `whoami` checks a key. The client sends a `pogoro-rust/<version>` User-Agent.
-- `Job::cost_micros` (and so `Invocation::cost_usd` and `spend`) reads the running
-  cost for finished jobs too. It used to read `estimated_cost_micros`, which is the
-  job's maximum cost until the host reports usage (after the job is already
-  finished) and stays the maximum for a job cancelled before it ran, so a short
-  `invoke` reported its timeout's full price.
-- The contract fixtures now live in `tests/fixtures`. Code formatted with `cargo fmt`.
-
-## 0.1.0 (unreleased)
-
-- Blocking client for jobs (run, get, cancel, list, wait), paged logs and
-  artifacts (find, upload via presigned PUT, download), with the Python SDK's
-  retry policy. Tests replay the shared contract fixtures.
+Versions 0.1 to 0.3 were never released. 0.4.0, the first release, has
+everything they built: the blocking client, auto job size, runtimes and
+packages, GPU mode with the CUDA fallback, parallel jobs and API key limits.

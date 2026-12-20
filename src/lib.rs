@@ -86,10 +86,10 @@ pub use blocking::{Client, Logs};
 #[allow(deprecated)]
 pub use client::fallback_idempotency_key;
 pub use client::{
-    check_idempotency_key, check_server_url, config_path, getenv,
-    new_idempotency_key, resolve_login, ClientBuilder, EstimateHook, InvokeOptions, KeyLimits,
-    LogSink, OnDone, OnEstimate, RunManyOptions, Sleeper, Spend, WaitOptions, DEFAULT_KEY_SCOPES,
-    FALLBACK_CPU, FALLBACK_RAM_MB, IDEMPOTENCY_HEADER, PRODUCTION_COORDINATOR, REPLAYED_HEADER,
+    check_idempotency_key, check_server_url, config_path, getenv, new_idempotency_key,
+    resolve_login, ClientBuilder, EstimateHook, InvokeOptions, KeyLimits, LogSink, OnDone,
+    OnEstimate, RunManyOptions, Sleeper, Spend, WaitOptions, DEFAULT_KEY_SCOPES, FALLBACK_CPU,
+    FALLBACK_RAM_MB, IDEMPOTENCY_HEADER, PRODUCTION_COORDINATOR, REPLAYED_HEADER,
 };
 pub use error::{Error, Result, GPU_REQUIRED, IDEMPOTENCY_KEY_REUSED, KEY_LIMIT_REACHED};
 pub use linux::{build_linux, build_linux_for, check_linux_binary, Arch};
@@ -106,3 +106,8 @@ pub use runtimes::{
     GPU_CLASSES, RUNTIMES,
 };
 pub use transfer::{InputsMode, Transfer, TransferOptions, Upload};
+
+// The README's examples compile as doctests (`cargo test --doc --all-features`).
+#[cfg(all(doctest, feature = "blocking", feature = "async"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

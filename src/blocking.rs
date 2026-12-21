@@ -77,6 +77,16 @@ impl BlockingHttp {
     }
 }
 
+/// A failed body read; for a presigned URL only its kind, so no URL can
+/// slip into the message.
+fn read_error(e: std::io::Error, hide_url: bool) -> String {
+    if hide_url {
+        format!("reading the answer failed ({:?})", e.kind())
+    } else {
+        e.to_string()
+    }
+}
+
 impl Transport for BlockingHttp {
     fn send(&self, req: Request) -> BoxFuture<'_, std::result::Result<Response, String>> {
         use std::io::Read;
@@ -86,7 +96,8 @@ impl Transport for BlockingHttp {
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
             let mut body = Vec::new();
-            resp.read_to_end(&mut body).map_err(|e| e.to_string())?;
+            resp.read_to_end(&mut body)
+                .map_err(|e| read_error(e, hide))?;
             Ok(Response {
                 status,
                 headers,
@@ -128,7 +139,7 @@ impl Transport for BlockingHttp {
                 .open(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
-            let n = std::io::copy(&mut resp, &mut w).map_err(|e| e.to_string())?;
+            let n = std::io::copy(&mut resp, &mut w).map_err(|e| read_error(e, hide))?;
             w.flush().map_err(|e| e.to_string())?;
             w.into_inner()
                 .map_err(|e| e.to_string())?

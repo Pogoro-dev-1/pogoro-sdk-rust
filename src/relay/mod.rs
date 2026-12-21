@@ -367,6 +367,7 @@ impl<T: Transport> Core<T> {
                 None => TICKET_WAIT_S,
             };
             let body = json!({"relay": name, "direction": "input", "wait_s": wait_s});
+            let asked = Instant::now();
             match self.request(Method::POST, &path, Some(&body)).await {
                 Err(e) if e.status == 409 => return Err(Via::Done),
                 Err(e) => return Err(Via::Retry(None, e.to_string())),
@@ -378,6 +379,12 @@ impl<T: Transport> Core<T> {
                         .map_err(|e| Via::Retry(None, e.to_string()))?;
                     if !matches!(j.status.as_str(), "queued" | "assigned" | "receiving") {
                         return Err(Via::Done);
+                    }
+                    // A server that answers at once instead of long-polling
+                    // is asked at most every 2 s.
+                    let quick = Duration::from_secs(2).saturating_sub(asked.elapsed());
+                    if !quick.is_zero() {
+                        self.http.sleep(quick).await;
                     }
                 }
                 Ok(v) => break v,

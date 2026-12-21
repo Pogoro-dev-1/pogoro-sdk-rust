@@ -492,6 +492,10 @@ impl<T: Transport> Core<T> {
         key: &str,
         owned: &mut Option<String>,
     ) -> Result<Job> {
+        // A retry of this call keeps the setup job an earlier try chose, so
+        // its body (`after`) and so its key's body stay the same.
+        let prior = owned.clone();
+        let prior = prior.as_deref();
         let mode = spec.gpu_mode(self.gpu_enabled)?;
         let libs = spec.cuda_libs();
         if spec.is_auto() {
@@ -530,6 +534,7 @@ impl<T: Transport> Core<T> {
                     &libs,
                     spec.runtime_image(),
                     key,
+                    prior,
                 )
                 .await?;
             self.hold(owned, &ready).await;
@@ -560,7 +565,7 @@ impl<T: Transport> Core<T> {
                 let info = self.job_size().await?;
                 if spec.gpu_possible(&info) {
                     let gpu = self
-                        .ready(&spec.with_mode(Some(GpuMode::Gpu)), &libs, key)
+                        .ready(&spec.with_mode(Some(GpuMode::Gpu)), &libs, key, prior)
                         .await?;
                     self.hold(owned, &gpu).await;
                     return self
@@ -583,7 +588,9 @@ impl<T: Transport> Core<T> {
                     .await
             }
             other => {
-                let r = self.ready(&spec.with_mode(other), &libs, key).await?;
+                let r = self
+                    .ready(&spec.with_mode(other), &libs, key, prior)
+                    .await?;
                 self.hold(owned, &r).await;
                 self.post_job(r.body, r.setup, key, String::new()).await
             }
@@ -592,7 +599,13 @@ impl<T: Transport> Core<T> {
 
     /// The body of `spec` (its mode resolved) and the setup job that
     /// installs a GPU job's packages (none when none is needed).
-    async fn ready(&self, spec: &JobSpec, libs: &[Library], key: &str) -> Result<Ready> {
+    async fn ready(
+        &self,
+        spec: &JobSpec,
+        libs: &[Library],
+        key: &str,
+        prior: Option<&str>,
+    ) -> Result<Ready> {
         let mut bare = spec.without_packages();
         let mut body = submit_body(&bare)?;
         if !is_gpu(&body) {
@@ -611,15 +624,24 @@ impl<T: Transport> Core<T> {
                 body = submit_body(&bare)?;
             }
         }
-        self.with_packages(body, spec.package_list(), libs, bare.runtime_image(), key)
-            .await
+        self.with_packages(
+            body,
+            spec.package_list(),
+            libs,
+            bare.runtime_image(),
+            key,
+            prior,
+        )
+        .await
     }
 
     /// A GPU job's body with its packages ready, and the setup job that
     /// installs them (none when they were installed before, or none are
     /// needed). See [`crate::gpu_setup`]. The setup job is sent with the key
     /// `{key}:setup`, so a retry of this submit finds the same one, and items
-    /// of one batch that need the same packages share one.
+    /// of one batch that need the same packages share one. With `prior` (the
+    /// setup job an earlier try of this call holds), that one is used again
+    /// without another look.
     async fn with_packages(
         &self,
         body: Map<String, Value>,
@@ -627,6 +649,7 @@ impl<T: Transport> Core<T> {
         libs: &[Library],
         known_image: bool,
         key: &str,
+        prior: Option<&str>,
     ) -> Result<Ready> {
         let image = body
             .get("image")
@@ -648,6 +671,15 @@ impl<T: Transport> Core<T> {
             ));
         }
         let project = self.project_of(&body).await?;
+        if let Some(id) = prior.filter(|p| !p.is_empty()) {
+            let body = gpu_setup::add_packages(&body, &ps, &project, Some(id))?;
+            // Already held by this call: not held a second time.
+            return Ok(Ready {
+                body,
+                setup: id.to_string(),
+                held: false,
+            });
+        }
         let names = ps.artifacts();
         let wanted: Vec<(&str, Option<&str>)> = names.iter().map(|n| (n.as_str(), None)).collect();
         if self.artifacts_ready_with(&project, &wanted).await? {

@@ -62,8 +62,9 @@ fn follow_outlasts_5xx_and_dropped_connections_without_cancelling() {
 
 #[test]
 fn a_wait_that_runs_out_while_the_job_cannot_be_read_cancels_it() {
-    let f = Fake::new();
-    for _ in 0..1000 {
+    // Real (short) sleeps, so the scripted answers outlast the wait.
+    let f = Fake::with(|b| b.sleep(|_| std::thread::sleep(Duration::from_millis(5))));
+    for _ in 0..5000 {
         f.st().job_gets.push_back(unavailable());
     }
     let e = f
@@ -422,4 +423,65 @@ async fn async_files_are_hashed_read_and_written_off_the_runtime() {
     assert_eq!(n, data.len() as u64);
     assert_eq!(std::fs::read(&out).unwrap(), data);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_retried_item_keeps_its_setup_job_and_so_its_body() {
+    // The first GPU submit fails past its retries; while the item waits, the
+    // setup job finishes and its packages become ready. The retry must still
+    // send the same body (with `after`), or the key would be "reused".
+    let (url, st) = common::start();
+    let s2 = st.clone();
+    let client = pogoro::Client::builder(&url, "k")
+        .gpu_enabled(false)
+        .sleep(move |_| {
+            let mut s = s2.lock().unwrap();
+            let names: Vec<String> = s
+                .posts
+                .first()
+                .and_then(|p| p["outputs"].as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|o| o["artifact"].as_str().map(str::to_string))
+                .collect();
+            for n in names {
+                s.artifacts.insert(n, 206);
+            }
+        })
+        .build()
+        .unwrap();
+    {
+        let mut s = st.lock().unwrap();
+        s.script.push_back(Step::Answer(
+            201,
+            json!({"id": "j1", "status": "queued", "image": "i"}),
+            vec![],
+        ));
+        for _ in 0..4 {
+            s.script.push_back(unavailable());
+        }
+    }
+    let results = client
+        .run_many(
+            &[gpu_spec(0).idempotency_key("item-a")],
+            RunManyOptions::default(),
+        )
+        .unwrap();
+    assert!(results[0].ok());
+    let s = st.lock().unwrap();
+    let gpu: Vec<&Value> = s
+        .seen
+        .iter()
+        .filter(|x| {
+            x.method == "POST" && x.path == "/v1/jobs" && x.key.as_deref() == Some("item-a")
+        })
+        .map(|x| &x.body)
+        .collect();
+    assert_eq!(gpu.len(), 5);
+    assert!(
+        gpu.iter().all(|b| **b == *gpu[0]),
+        "every try sends the same body"
+    );
+    assert_eq!(gpu[0]["after"], json!(["j1"]));
+    assert!(s.cancelled.is_empty());
 }

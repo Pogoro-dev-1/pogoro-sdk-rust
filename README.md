@@ -270,10 +270,16 @@ job.
 
 - The setup job is sent with the submit's idempotency key plus `:setup`, so a
   retried submit finds the same one. Jobs of one `run_many` (or calls on one
-  client) that need the same packages while it runs share it.
-- It is cancelled when the submit that started it fails for good (a refused
-  GPU job, an error), but not while another job waits on it, and not while
-  `run_many` waits out a key's limit of jobs at once.
+  client) that need the same packages share it while it has not failed.
+- It is cancelled only when this client made it (not a replay of an earlier
+  key), no submitted job waits on it, and no other call is still using it:
+  so a refused GPU job or an error cancels a setup job no one else needs,
+  and `run_many` keeps it while it waits out a key's limit of jobs at once.
+- One edge remains: retrying a GPU submit with your own key after its setup
+  job has finished can fail with `idempotency_key_reused`. The packages are
+  ready by then, so the job's body no longer names the setup job (`after`)
+  and differs from the one the key first sent. Use a new key, or keep the
+  first answer.
 - **Trust:** the artifacts are reused by name. Anyone who can write artifacts
   in that project (any API key of the account with the `artifacts` scope)
   could put other files under those names, and the next GPU job would unpack
@@ -493,11 +499,11 @@ refused and `Auto` uses the store.
   are ranked by TCP connect time; each is tried twice per round, three
   rounds. Each fallback is reported to the coordinator
   (`POST /v1/jobs/{id}/transfer`, metrics only).
-- **How long it waits.** The send waits for a host to take the job and join
-  a relay for at most `ClientBuilder::relay_wait` (default: the job's
-  `timeout_s` plus 10 minutes, else 1 hour); then durable inputs are left to
-  the store copy and direct ones fail. A stream that is moving is not cut,
-  but each read or write on it times out after 120 s idle.
+- **How long it takes.** A relay stream with nothing moving either way for
+  60 s is dropped (and tried again as above). A whole send, waiting for a
+  host included, is given up after `ClientBuilder::relay_timeout` (default 6
+  hours) with code `relay_timeout`; with `Durable` inputs the host can still
+  take the store copy.
 - **`InputsMode`.** `Durable` (default) also uploads a store copy at the same
   time, which the host takes if no relay can carry the files. `Direct` sends
   them only through the relay: the job then fails `inputs_unavailable`
@@ -678,11 +684,12 @@ Artifacts (`upload_artifact`, `find_artifact`, `download_artifact`, and
 `download_artifact_to(id, path)`, which streams the file to disk instead of
 memory) and `default_project_id`. Artifact bytes go to and from presigned
 storage URLs, which never receive your key and must be `https://` (plain
-http only to this machine, or with `allow_insecure`). A transfer has no total
-time limit: a download fails when no byte arrives for
-`ClientBuilder::transfer_timeout` (60 s), and an upload may take that long
-plus a second per 64 KiB. A storage error keeps only the store's error code
-and message.
+http only to this machine, or with `allow_insecure`); a redirect from one
+fails with code `redirect_refused`. A download has no total time limit: it
+fails when no byte arrives for `ClientBuilder::transfer_timeout` (60 s). An
+upload shows no progress until it is answered, so it gets that long plus a
+second per 64 KiB, and at least 600 s. A storage error keeps only the
+store's error code and message.
 
 When Pogoro advertises uploads in parts (`multipart_above_bytes` in the
 artifact create answer) and the data is larger, `upload_artifact` sends it in

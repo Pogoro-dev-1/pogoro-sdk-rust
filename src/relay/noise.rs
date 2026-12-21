@@ -52,7 +52,7 @@ impl Key {
         let mut private = [0u8; 32];
         SystemRandom::new()
             .fill(&mut private)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "no system randomness"))?;
+            .map_err(|_| io::Error::other("no system randomness"))?;
         Ok(Key::from_private(private))
     }
 
@@ -114,7 +114,7 @@ impl Cipher {
 
     fn nonce(&mut self) -> io::Result<Nonce> {
         if self.n == u64::MAX {
-            return Err(io::Error::new(io::ErrorKind::Other, "e2e: nonce exhausted"));
+            return Err(io::Error::other("e2e: nonce exhausted"));
         }
         let mut b = [0u8; 12];
         b[4..].copy_from_slice(&self.n.to_be_bytes());
@@ -130,7 +130,7 @@ impl Cipher {
         let tag = self
             .key
             .seal_in_place_separate_tag(nonce, Aad::from(ad), &mut out[start..])
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "e2e: seal failed"))?;
+            .map_err(|_| io::Error::other("e2e: seal failed"))?;
         out.extend_from_slice(tag.as_ref());
         Ok(())
     }

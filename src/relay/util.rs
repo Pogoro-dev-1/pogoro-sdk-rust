@@ -37,7 +37,7 @@ pub(crate) fn b64_decode(s: &str, a: Alphabet, p: Padding) -> Option<Vec<u8>> {
     let b = s.as_bytes();
     let body = match p {
         Padding::Required => {
-            if b.len() % 4 != 0 {
+            if !b.len().is_multiple_of(4) {
                 return None;
             }
             let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
@@ -206,7 +206,7 @@ pub(crate) fn parse_uuid(s: &str) -> Option<[u8; 16]> {
 
 /// Lower- or upper-case hex.
 pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())

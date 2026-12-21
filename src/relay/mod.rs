@@ -24,10 +24,10 @@ use crate::transfer::{input_entry, InputsMode, Local, TransferOptions};
 const ROUNDS: usize = 3;
 /// Each splice ticket request long-polls this many seconds.
 const TICKET_WAIT_S: u64 = 20;
-/// Without `relay_wait`: how long past the job's `timeout_s` a relayed send
-/// waits for a host, and the wait for a job without one.
-const RELAY_WAIT_MARGIN: Duration = Duration::from_secs(600);
-const RELAY_WAIT_DEFAULT: Duration = Duration::from_secs(3600);
+/// Without `relay_timeout`: the longest a whole relayed send may take.
+const RELAY_TIMEOUT_DEFAULT: Duration = Duration::from_secs(6 * 3600);
+/// The error code of a relayed send that ran out of time.
+const RELAY_TIMEOUT: &str = "relay_timeout";
 
 /// Fallback reasons reported to the coordinator.
 const REASON_RELAY_UNAVAILABLE: &str = "relay_unavailable";
@@ -60,7 +60,7 @@ enum Via {
     Mismatch(String),
     /// Try again; with a fallback reason to report.
     Retry(Option<&'static str>, String),
-    /// The wait for a host ran out ([`crate::ClientBuilder::relay_wait`]).
+    /// The send ran out of time ([`crate::ClientBuilder::relay_timeout`]).
     Expired,
 }
 
@@ -216,14 +216,8 @@ impl<T: Transport> Core<T> {
             }
             spec = spec.field("project_id", json!(project));
         }
-        let wait = self.relay_wait.unwrap_or_else(|| {
-            spec.field_value("timeout_s")
-                .and_then(Value::as_u64)
-                .filter(|s| *s > 0)
-                .map(|s| Duration::from_secs(s) + RELAY_WAIT_MARGIN)
-                .unwrap_or(RELAY_WAIT_DEFAULT)
-        });
-        let deadline = Instant::now().checked_add(wait);
+        let limit = self.relay_timeout.unwrap_or(RELAY_TIMEOUT_DEFAULT);
+        let deadline = Instant::now().checked_add(limit);
         let job = self.submit_with(&spec, None).await?;
         let send = Box::pin(self.send_inputs(&job.id, &plan, opts, deadline));
         let store = Box::pin(async move {
@@ -299,23 +293,40 @@ impl<T: Transport> Core<T> {
                 self.report(job_id, "relay", REASON_RELAY_UNAVAILABLE).await;
             }
         }
-        let why = if expired {
-            "No host joined a relay in time (relay_wait)"
-        } else {
-            "No relay could carry the inputs"
-        };
+        if expired {
+            let durable = plan.mode == InputsMode::Durable;
+            self.report(
+                job_id,
+                if durable { "store" } else { "relay" },
+                if durable {
+                    REASON_STORE
+                } else {
+                    REASON_PEER_TIMEOUT
+                },
+            )
+            .await;
+            let then = if durable {
+                "the host can still take the store copy"
+            } else {
+                "with InputsMode::Direct there is no store copy, so the job fails with inputs_unavailable"
+            };
+            let mut e = Error::new(
+                0,
+                RELAY_TIMEOUT,
+                format!("the relayed send ran past relay_timeout and was stopped; {then}"),
+            );
+            e.details.insert("job_id".into(), json!(job_id));
+            return Err(e);
+        }
         if plan.mode == InputsMode::Durable {
             self.report(job_id, "store", REASON_STORE).await;
-            opts.note(&format!("{why}; the host takes the store copy."));
+            opts.note("No relay could carry the inputs; the host takes the store copy.");
             return Ok(());
-        }
-        if expired {
-            self.report(job_id, "relay", REASON_PEER_TIMEOUT).await;
         }
         Err(Error::new(
             0,
             FAILURE_INPUTS_UNAVAILABLE,
-            format!("{why}, and with InputsMode::Direct there is no store copy: the job fails with inputs_unavailable. Submit it again, or use InputsMode::Durable"),
+            "no relay could carry the inputs, and with InputsMode::Direct there is no store copy: the job fails with inputs_unavailable. Submit it again, or use InputsMode::Durable",
         ))
     }
 
@@ -374,7 +385,7 @@ impl<T: Transport> Core<T> {
         };
         let field = |k: &str| resp.get(k).and_then(Value::as_str).unwrap_or_default();
         let raw = Some(field("ticket"))
-            .filter(|t| t.len() <= (transport::TICKET_MAX * 4 + 2) / 3)
+            .filter(|t| t.len() <= (transport::TICKET_MAX * 4).div_ceil(3))
             .and_then(|t| util::b64_decode(t, util::Alphabet::Url, util::Padding::None))
             .ok_or_else(|| Via::Retry(None, "ticket: malformed".into()))?;
         let ticket = transport::parse_ticket(&raw).map_err(|e| Via::Retry(None, e))?;
@@ -391,7 +402,7 @@ impl<T: Transport> Core<T> {
         let relay = ticket.relay().to_string();
         self.http
             .blocking(Box::new(move || {
-                session(&shared, &relay, &raw, &peer, &job, attempt)
+                session(&shared, &relay, &raw, &peer, &job, attempt, deadline)
             }))
             .await
     }
@@ -406,6 +417,55 @@ fn session(
     peer: &[u8; 32],
     job: &[u8; 16],
     attempt: u16,
+    deadline: Option<Instant>,
+) -> std::result::Result<u64, Via> {
+    let r = session_inner(sh, name, ticket, peer, job, attempt, deadline);
+    if deadline.is_some_and(|d| Instant::now() >= d) && r.is_err() {
+        return Err(Via::Expired);
+    }
+    r
+}
+
+/// Shuts a relay stream's socket at `deadline`, so a stream that keeps
+/// moving still ends on time; stopped when dropped.
+struct Watchdog(Option<std::sync::mpsc::Sender<()>>);
+
+impl Watchdog {
+    fn start(sock: &std::net::TcpStream, deadline: Option<Instant>) -> Watchdog {
+        let Some(deadline) = deadline else {
+            return Watchdog(None);
+        };
+        let Ok(sock) = sock.try_clone() else {
+            return Watchdog(None);
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(left) {
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        Watchdog(Some(tx))
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn session_inner(
+    sh: &Shared,
+    name: &str,
+    ticket: &[u8],
+    peer: &[u8; 32],
+    job: &[u8; 16],
+    attempt: u16,
+    deadline: Option<Instant>,
 ) -> std::result::Result<u64, Via> {
     let relay = sh
         .guard
@@ -418,6 +478,7 @@ fn session(
             format!("relay transport: {name} unreachable over TLS: {e}"),
         )
     })?;
+    let _watchdog = Watchdog::start(&s.sock, deadline);
     if let Err(e) = transport::join(&mut s, ticket) {
         return Err(match e {
             transport::JoinError::Status(st) if st == transport::STATUS_PEER_TIMEOUT => Via::Retry(
@@ -444,5 +505,44 @@ fn session(
             "xfer: a file does not match the manifest (SHA-256 or size)".into(),
         )),
         Err(e) => Err(Via::Retry(None, e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn the_watchdog_ends_a_stream_at_its_deadline() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (_server, _) = l.accept().unwrap();
+        let start = Instant::now();
+        let _w = Watchdog::start(&c, Some(start + Duration::from_millis(200)));
+        let mut b = [0u8; 1];
+        // Nothing arrives: the read ends only because the watchdog shuts the socket.
+        let n = c.read(&mut b).unwrap_or(0);
+        assert_eq!(n, 0);
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(150) && took < Duration::from_secs(10),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_watchdog_leaves_the_stream_open() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut server, _) = l.accept().unwrap();
+        drop(Watchdog::start(
+            &c,
+            Some(Instant::now() + Duration::from_millis(100)),
+        ));
+        std::thread::sleep(Duration::from_millis(300));
+        std::io::Write::write_all(&mut server, b"x").unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(c.read(&mut b).unwrap(), 1);
     }
 }

@@ -76,6 +76,8 @@ pub struct St {
     pub part_puts: Vec<u64>,
     /// Answers for GET /v1/jobs/<id>, in order, before the usual one.
     pub job_gets: VecDeque<Step>,
+    /// Presigned GETs and PUTs answer with a redirect.
+    pub storage_redirect: bool,
 }
 
 /// Start the fake coordinator: its URL and its state.
@@ -181,6 +183,18 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
         body: body.clone(),
     });
     let (code, out, headers): (u16, Value, Vec<(&str, &str)>) = match method.as_str() {
+        "GET" | "PUT"
+            if s.storage_redirect && (path.starts_with("/blob/") || path.starts_with("/put/")) =>
+        {
+            (
+                307,
+                json!({}),
+                vec![(
+                    "Location",
+                    "https://elsewhere.example/x?X-Amz-Signature=secret",
+                )],
+            )
+        }
         "POST" if path == "/v1/artifacts" => {
             let name = body["name"].as_str().unwrap_or("").to_string();
             let mut v = json!({"id": format!("a-{name}"), "put_url": format!("{url}/put/{name}"),
@@ -202,7 +216,7 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                 "start" => (
                     200,
                     json!({"upload_id": "up-1", "part_size": ps,
-                           "part_count": (size + ps - 1) / ps}),
+                           "part_count": size.div_ceil(ps)}),
                     vec![],
                 ),
                 "parts" => {

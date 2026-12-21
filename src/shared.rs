@@ -66,8 +66,10 @@ const NO_RETRY_CODES: &[&str] = &["key_limit_reached", "quota_exceeded"];
 /// Part URLs live 15 minutes; a batch signed longer ago than this is signed again.
 const PART_URL_REFRESH: Duration = Duration::from_secs(10 * 60);
 /// An upload to a presigned URL may take the transfer timeout plus one
-/// second per this many bytes.
+/// second per this many bytes, and at least [`UPLOAD_MIN`]: a PUT shows no
+/// progress until it is answered, so it cannot have an idle timeout.
 const UPLOAD_FLOOR_BYTES_PER_S: u64 = 64 << 10;
+const UPLOAD_MIN: Duration = Duration::from_secs(600);
 /// How long an item waits for another item's setup job to be submitted
 /// before it submits its own.
 const SETUP_WAIT: Duration = Duration::from_secs(120);
@@ -162,7 +164,7 @@ pub(crate) struct Core<T> {
     pub transfer_timeout: Duration,
     pub print_estimates: bool,
     #[cfg_attr(not(feature = "relay"), allow(dead_code))]
-    pub relay_wait: Option<Duration>,
+    pub relay_timeout: Option<Duration>,
     /// Setup jobs this client started, by project and package set, so items
     /// of one batch (or calls on one client) share one.
     pub setups: Mutex<HashMap<String, Slot>>,
@@ -175,19 +177,22 @@ pub(crate) enum Slot {
     Pending,
     Ready {
         id: String,
-        /// The submit key of the call that started it.
-        owner: String,
-        /// Another call's job waits on it too, so it is never cancelled.
-        shared: bool,
+        /// This client submitted it (not a replay of an earlier key).
+        created: bool,
+        /// How many calls hold it: they looked it up and have not yet
+        /// submitted their job or given up.
+        holders: usize,
+        /// A submitted job waits on it (`after`).
+        depended: bool,
     },
 }
 
 /// A GPU job's body, its setup job's id ("" when none) and whether this call
-/// started that setup job (not a replay, not another call's).
+/// holds that setup job in [`Core::setups`] (and so must release it).
 pub(crate) struct Ready {
     body: Map<String, Value>,
     setup: String,
-    owned: bool,
+    held: bool,
 }
 
 /// Removes a [`Slot::Pending`] that never became ready (an error, or a
@@ -362,7 +367,7 @@ impl<T: Transport> Core<T> {
             .await
             .map_err(|e| Error::new(0, "connection", e))?;
         if !(200..300).contains(&resp.status) {
-            return Err(storage_error(resp.status, &resp.body));
+            return Err(storage_answer_error(&resp, url));
         }
         Ok(resp.body)
     }
@@ -378,10 +383,10 @@ impl<T: Transport> Core<T> {
     ) -> Result<Request> {
         check_presigned_url(url, self.allow_insecure)?;
         let kind = match &body {
-            Some(b) => Kind::Upload(
+            Some(b) => Kind::Upload(UPLOAD_MIN.max(
                 self.transfer_timeout
                     + Duration::from_secs(b.len() as u64 / UPLOAD_FLOOR_BYTES_PER_S),
-            ),
+            )),
             None => Kind::Download,
         };
         Ok(Request {
@@ -450,19 +455,15 @@ impl<T: Transport> Core<T> {
         on_estimate: Option<EstimateHook<'_>>,
         key: &str,
     ) -> Result<Job> {
-        let mut owned = None;
-        let r = self
-            .submit_attempt(spec, on_estimate, key, &mut owned)
-            .await;
-        if r.is_err() {
-            self.give_up_setup(owned).await;
-        }
+        let mut held = None;
+        let r = self.submit_attempt(spec, on_estimate, key, &mut held).await;
+        self.release_setup(held, r.is_ok()).await;
         r
     }
 
-    /// One try of a submit. `owned` gets the id of a setup job this call
-    /// started (not a replay, not another call's), for the caller to cancel
-    /// when it gives up: a caller that tries again keeps it.
+    /// One try of a submit. `owned` gets the id of the setup job this call
+    /// holds, for the caller to release once it has submitted its job or
+    /// gives up: a caller that tries again keeps holding it.
     async fn submit_attempt(
         &self,
         spec: &JobSpec,
@@ -531,7 +532,7 @@ impl<T: Transport> Core<T> {
                     key,
                 )
                 .await?;
-            own(owned, &ready);
+            self.hold(owned, &ready).await;
             if mode == Some(GpuMode::Auto) {
                 return self
                     .submit_or_fall_back(
@@ -561,7 +562,7 @@ impl<T: Transport> Core<T> {
                     let gpu = self
                         .ready(&spec.with_mode(Some(GpuMode::Gpu)), &libs, key)
                         .await?;
-                    own(owned, &gpu);
+                    self.hold(owned, &gpu).await;
                     return self
                         .submit_or_fall_back(gpu, || on_cpus(&info), key, owned)
                         .await;
@@ -583,7 +584,7 @@ impl<T: Transport> Core<T> {
             }
             other => {
                 let r = self.ready(&spec.with_mode(other), &libs, key).await?;
-                own(owned, &r);
+                self.hold(owned, &r).await;
                 self.post_job(r.body, r.setup, key, String::new()).await
             }
         }
@@ -658,18 +659,18 @@ impl<T: Transport> Core<T> {
             let body = gpu_setup::add_packages(&body, &ps, &project, None)?;
             return Ok(Ready::plain(body));
         }
-        let (setup, owned) = self.setup_for(&ps, &project, key).await?;
+        let (setup, held) = self.setup_for(&ps, &project, key).await?;
         let body = gpu_setup::add_packages(&body, &ps, &project, Some(&setup))?;
-        Ok(Ready { body, setup, owned })
+        Ok(Ready { body, setup, held })
     }
 
     fn lock_setups(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
         self.setups.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The setup job for `ps`: one this client already started and that has
-    /// not ended (shared, so never cancelled by its starter), else a new one.
-    /// The id, and whether this call (its key) started it.
+    /// The setup job for `ps`: one this client already started that has not
+    /// failed, else a new one. The id, and whether this call now holds it in
+    /// [`Core::setups`] (see [`Core::release_setup`]).
     async fn setup_for(
         &self,
         ps: &gpu_setup::PackageSet,
@@ -679,7 +680,7 @@ impl<T: Transport> Core<T> {
         enum Step {
             Claim,
             Wait,
-            Reuse(String, String),
+            Reuse(String),
             Alone,
         }
         let slot_key = format!("{project}/{}", ps.key());
@@ -687,36 +688,31 @@ impl<T: Transport> Core<T> {
         loop {
             let step = {
                 let mut m = self.lock_setups();
-                match m.get(&slot_key) {
-                    None => {
-                        m.insert(slot_key.clone(), Slot::Pending);
-                        Step::Claim
-                    }
+                let step = match m.get_mut(&slot_key) {
+                    None => Step::Claim,
                     Some(Slot::Pending) if since.elapsed() < SETUP_WAIT => Step::Wait,
                     Some(Slot::Pending) => Step::Alone,
-                    Some(Slot::Ready { id, owner, .. }) => Step::Reuse(id.clone(), owner.clone()),
+                    Some(Slot::Ready { id, holders, .. }) => {
+                        // Held from the moment it is looked up, so it is not
+                        // cancelled while this call reads it.
+                        *holders += 1;
+                        Step::Reuse(id.clone())
+                    }
+                };
+                if matches!(step, Step::Claim) {
+                    m.insert(slot_key.clone(), Slot::Pending);
                 }
+                step
             };
             match step {
                 Step::Wait => {
                     self.http.sleep(Duration::from_millis(50)).await;
                     YieldOnce(false).await;
                 }
-                Step::Reuse(id, owner) => {
-                    // A read that fails is taken as alive: the job named in
-                    // `after` then decides.
-                    let alive = self.get(&id).await.map(|j| !j.done()).unwrap_or(true);
-                    if alive {
-                        let ours = !owner.is_empty() && owner == key;
-                        if !ours {
-                            if let Some(Slot::Ready { shared, .. }) =
-                                self.lock_setups().get_mut(&slot_key)
-                            {
-                                *shared = true;
-                            }
-                        }
+                Step::Reuse(id) => {
+                    if !self.failed(&id).await {
                         event!(info, setup_job = %id, "using the setup job already started for these packages");
-                        return Ok((id, ours));
+                        return Ok((id, true));
                     }
                     let mut m = self.lock_setups();
                     if matches!(m.get(&slot_key), Some(Slot::Ready { id: i, .. }) if *i == id) {
@@ -729,31 +725,35 @@ impl<T: Transport> Core<T> {
                         key: slot_key.clone(),
                         done: false,
                     };
-                    let (id, owned) = self.post_setup(ps, project, key).await?;
-                    let owner = if owned {
-                        key.to_string()
-                    } else {
-                        String::new()
-                    };
+                    let (id, created) = self.post_setup(ps, project, key).await?;
                     self.lock_setups().insert(
                         slot_key.clone(),
                         Slot::Ready {
                             id: id.clone(),
-                            owner,
-                            shared: false,
+                            created,
+                            holders: 1,
+                            depended: false,
                         },
                     );
                     pending.done = true;
-                    return Ok((id, owned));
+                    return Ok((id, true));
                 }
-                Step::Alone => return self.post_setup(ps, project, key).await,
+                // Not shared, and so never cancelled.
+                Step::Alone => return Ok((self.post_setup(ps, project, key).await?.0, false)),
             }
         }
     }
 
-    /// Submit the setup job with `{key}:setup`. A replay of a setup job that
-    /// has ended (cancelled when an earlier call with this key gave up, or
-    /// failed) is no use, so the next key (`{key}:setup2`, ...) is tried.
+    /// Whether a job has ended without succeeding (failed, cancelled, ...).
+    /// A read that fails says no: the job named in `after` then decides.
+    async fn failed(&self, id: &str) -> bool {
+        self.get(id).await.is_ok_and(|j| j.done() && !j.succeeded())
+    }
+
+    /// Submit the setup job with `{key}:setup`; its id and whether this
+    /// submit made it (not a replay). A replay of a setup job that failed
+    /// (or was cancelled when an earlier call with this key gave up) is no
+    /// use, so the next key (`{key}:setup2`, ...) is tried.
     async fn post_setup(
         &self,
         ps: &gpu_setup::PackageSet,
@@ -780,37 +780,61 @@ impl<T: Transport> Core<T> {
                 );
                 return Ok((j.id, true));
             }
-            let alive = self.get(&j.id).await.map(|s| !s.done()).unwrap_or(true);
-            if alive || n >= 4 {
+            if !self.failed(&j.id).await || n >= 4 {
                 return Ok((j.id, false));
             }
             n += 1;
         }
     }
 
-    /// The caller gives up on a submit: cancel the setup job it started,
-    /// unless another call's job waits on it too.
-    async fn give_up_setup(&self, id: Option<String>) {
+    /// Note the setup job `r` holds as this call's. A call that tries again
+    /// looks its setup job up again: it holds it once, not twice.
+    async fn hold(&self, held: &mut Option<String>, r: &Ready) {
+        if !r.held {
+            return;
+        }
+        match held.as_deref() {
+            Some(h) if h == r.setup => self.release_setup(Some(r.setup.clone()), false).await,
+            _ => {
+                let before = held.replace(r.setup.clone());
+                self.release_setup(before, false).await;
+            }
+        }
+    }
+
+    /// A call lets go of the setup job it holds: `depended` when its job was
+    /// submitted (and waits on it). The setup job is cancelled only when this
+    /// client made it (not a replay), no submitted job waits on it, and no
+    /// other call holds it.
+    async fn release_setup(&self, id: Option<String>, depended: bool) {
         let Some(id) = id.filter(|i| !i.is_empty()) else {
             return;
         };
         let cancel = {
             let mut m = self.lock_setups();
-            let slot = m
-                .iter()
-                .find(|(_, s)| matches!(s, Slot::Ready { id: i, .. } if *i == id))
-                .map(|(k, s)| (k.clone(), matches!(s, Slot::Ready { shared: true, .. })));
-            match slot {
-                Some((_, true)) => false,
-                Some((k, false)) => {
+            let found = m.iter_mut().find_map(|(k, s)| match s {
+                Slot::Ready {
+                    id: i,
+                    created,
+                    holders,
+                    depended: d,
+                } if *i == id => {
+                    *d |= depended;
+                    *holders = holders.saturating_sub(1);
+                    Some((k.clone(), *holders == 0 && *created && !*d))
+                }
+                _ => None,
+            });
+            match found {
+                Some((k, true)) => {
                     m.remove(&k);
                     true
                 }
-                None => true,
+                _ => false,
             }
         };
         if cancel {
-            event!(info, setup_job = %id, "cancelling the setup job of a submit that failed");
+            event!(info, setup_job = %id, "cancelling a setup job no submitted job needs");
             self.cancel_quietly(&id).await;
         }
     }
@@ -912,7 +936,8 @@ impl<T: Transport> Core<T> {
         match self.post_job(gpu.body, gpu.setup, key, String::new()).await {
             Err(e) if gpu_refused(&e) || e.idempotency_key_reused() => {
                 let reused = e.idempotency_key_reused();
-                self.give_up_setup(owned.take()).await;
+                // The CPU job does not need it.
+                self.release_setup(owned.take(), false).await;
                 let body = match cpu_body() {
                     Ok(b) => b,
                     Err(_) if reused => return Err(e),
@@ -1270,12 +1295,12 @@ impl<T: Transport> Core<T> {
         // retries) is tried again, with the same key, for as long as the job
         // could wait.
         let until = Instant::now() + opts.timeout;
-        // The setup job this item started: kept across tries, cancelled if
-        // the item gives up.
+        // The setup job this item holds: kept across tries, released once
+        // its job is submitted or it gives up.
         let mut owned = None;
         let job = loop {
             if batch.lock().stop.is_some() {
-                self.give_up_setup(owned).await;
+                self.release_setup(owned, false).await;
                 return Ok(None);
             }
             let hook = opts
@@ -1306,11 +1331,12 @@ impl<T: Transport> Core<T> {
                     delay = (delay * 2).min(Duration::from_secs(30));
                 }
                 Err(e) => {
-                    self.give_up_setup(owned).await;
+                    self.release_setup(owned, false).await;
                     return Err(e);
                 }
             }
         };
+        self.release_setup(owned, true).await;
         batch.lock().live.insert(job.id.clone());
         let r = self
             .follow(
@@ -1738,7 +1764,7 @@ impl<T: Transport> Core<T> {
             .await
             .map_err(|e| Error::new(0, "connection", e))?;
         if !(200..300).contains(&resp.status) {
-            return Err(storage_error(resp.status, &resp.body));
+            return Err(storage_answer_error(&resp, &signed.0));
         }
         match resp.headers.get("etag").and_then(|v| v.to_str().ok()) {
             Some(etag) if !etag.is_empty() => Ok(etag.to_string()),
@@ -1801,7 +1827,7 @@ impl<T: Transport> Core<T> {
         };
         if !(200..300).contains(&resp.status) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(storage_error(resp.status, &resp.body));
+            return Err(storage_answer_error(&resp, &url));
         }
         let (from, to) = (tmp.clone(), path.to_path_buf());
         let moved = self
@@ -2026,15 +2052,8 @@ impl Ready {
         Ready {
             body,
             setup: String::new(),
-            owned: false,
+            held: false,
         }
-    }
-}
-
-/// Note the setup job `r` names if this call started it.
-fn own(owned: &mut Option<String>, r: &Ready) {
-    if r.owned && !r.setup.is_empty() {
-        *owned = Some(r.setup.clone());
     }
 }
 
@@ -2059,22 +2078,52 @@ fn retry_wait(base: Duration, max: Duration, attempt: u32, retry_after: Option<f
     Duration::try_from_secs_f64(wait).unwrap_or(max).min(max)
 }
 
-/// The error for a 3xx from the coordinator: never followed, since the API
-/// key would go with it. Names only the target's host.
-fn redirect_refused(status: u16, url: &str, location: Option<String>) -> Error {
-    let host = location
+/// The host a redirect from `url` to `location` points at.
+fn redirect_host(url: &str, location: Option<String>) -> String {
+    location
         .and_then(|l| {
             reqwest::Url::parse(url)
                 .ok()
                 .and_then(|base| base.join(&l).ok())
         })
         .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_else(|| "an unknown place".into());
+        .unwrap_or_else(|| "an unknown place".into())
+}
+
+/// The error for a 3xx from the coordinator: never followed, since the API
+/// key would go with it. Names only the target's host.
+fn redirect_refused(status: u16, url: &str, location: Option<String>) -> Error {
+    let host = redirect_host(url, location);
     let mut e = Error::new(
         status,
         "redirect_refused",
         format!(
             "the server answered {status}, a redirect to {host}; the client does not follow redirects, so your API key is never sent elsewhere. Set the server URL to where it should go"
+        ),
+    );
+    e.details.insert("host".into(), json!(host));
+    e
+}
+
+/// The error for a storage answer that is not 2xx: a redirect is refused
+/// (`redirect_refused`, naming only the host), anything else is
+/// [`storage_error`].
+fn storage_answer_error(resp: &Response, url: &str) -> Error {
+    if !(300..400).contains(&resp.status) {
+        return storage_error(resp.status, &resp.body);
+    }
+    let location = resp
+        .headers
+        .get("Location")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let host = redirect_host(url, location);
+    let mut e = Error::new(
+        resp.status,
+        "redirect_refused",
+        format!(
+            "storage answered {}, a redirect to {host}; presigned transfers do not follow redirects",
+            resp.status
         ),
     );
     e.details.insert("host".into(), json!(host));

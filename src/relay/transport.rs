@@ -25,9 +25,10 @@ pub(crate) const ALPN: &[u8] = b"pgr-relay/1";
 pub(crate) const TLS_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait for the host to join.
 pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(90);
-/// How long a read may wait once the splice is up. The relay closes a splice
-/// idle for 30 s, so this only bounds a hang.
-pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a read or a write may wait once the splice is up: a stream with
+/// nothing moving either way for this long is dropped. The relay closes a
+/// splice idle for 30 s, so this only bounds a hang.
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The longest encoded splice ticket.
 pub(crate) const TICKET_MAX: usize =
@@ -335,11 +336,11 @@ fn dial_one(r: &Relay, addr: SocketAddr) -> io::Result<Stream> {
         .max(Duration::from_millis(1));
     tcp.set_read_timeout(Some(left))?;
     tcp.set_write_timeout(Some(left))?;
-    let config = client_config(r).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let config = client_config(r).map_err(io::Error::other)?;
     let name = ServerName::try_from(r.name.clone())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let conn = ClientConnection::new(Arc::new(config), name)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
     let mut s = StreamOwned::new(conn, tcp);
     while s.conn.is_handshaking() {
         s.conn.complete_io(&mut s.sock)?;

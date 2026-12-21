@@ -693,6 +693,7 @@ fn a_gpu_job_with_packages_gets_a_setup_job_then_reuses_it() {
         let mut s = f.st();
         s.posts.clear();
         s.artifacts.insert(names[0].clone(), 404);
+        s.status.insert("j1".into(), "failed".into());
     }
     f.client.submit(&spec).unwrap();
     assert_eq!(f.posts().len(), 2);
@@ -740,9 +741,11 @@ fn gpu_enabled_with_packages_tries_the_gpu() {
     assert_eq!(p.len(), 2);
     assert_eq!(p[1]["class"], "gpu.s");
     assert_eq!((job.fallback.as_str(), job.setup_job.as_str()), ("", "j1"));
-    // Refused: the setup job is cancelled and the job runs on CPUs, installing
+    // Refused (a new client, so the setup job is its own and no job waits on
+    // it): the setup job is cancelled and the job runs on CPUs, installing
     // its packages itself.
-    f.st().posts.clear();
+    let f = Fake::new();
+    f.st().gpu = true;
     refuse_gpu(&f);
     let job = f.client.submit(&spec).unwrap();
     let p = f.posts();

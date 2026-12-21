@@ -200,6 +200,27 @@ fn the_coordinator_client_never_follows_a_redirect() {
     assert_eq!(job_gets(&f), 1, "neither followed nor retried");
 }
 
+#[test]
+fn presigned_transfers_never_follow_a_redirect() {
+    let f = Fake::new();
+    f.st().storage_redirect = true;
+    let e = f
+        .client
+        .upload_artifact("proj-1", "r.bin", "v1", b"data")
+        .unwrap_err();
+    assert_eq!(e.code, "redirect_refused");
+    assert!(e.message.contains("elsewhere.example"), "{}", e.message);
+    assert!(!e.to_string().contains("secret"));
+    assert!(f.st().completed.is_empty());
+    f.st().uploads.insert("r.bin".into(), b"data".to_vec());
+    let e = f.client.download_artifact("a-r.bin").unwrap_err();
+    assert_eq!(e.code, "redirect_refused");
+    let out = std::env::temp_dir().join(format!("pgr-sdk-{}-redir.bin", std::process::id()));
+    let e = f.client.download_artifact_to("a-r.bin", &out).unwrap_err();
+    assert_eq!(e.code, "redirect_refused");
+    assert!(!out.exists());
+}
+
 // -- setup jobs -----------------------------------------------------------------
 
 fn gpu_spec(n: usize) -> JobSpec {
@@ -287,6 +308,19 @@ fn a_setup_job_another_call_uses_is_not_cancelled() {
     f.client.submit(&gpu_spec(1)).unwrap_err();
     assert!(f.st().cancelled.is_empty());
     assert_eq!(f.posts().iter().filter(|b| is_setup(b)).count(), 1);
+}
+
+#[test]
+fn a_failed_setup_job_is_not_shared() {
+    let f = Fake::new();
+    f.client.submit(&gpu_spec(0)).unwrap();
+    f.st().status.insert("j1".into(), "failed".into());
+    f.st().posts.clear();
+    let job = f.client.submit(&gpu_spec(1)).unwrap();
+    let posts = f.posts();
+    assert_eq!(posts.iter().filter(|b| is_setup(b)).count(), 1, "a new one");
+    assert_eq!(job.setup_job, "j1"); // the fake numbers jobs by posts seen
+    assert!(f.st().cancelled.is_empty());
 }
 
 #[test]

@@ -64,7 +64,7 @@ pub(crate) fn plan_fits(size: u64, part_size: u64, part_count: u64) -> bool {
     part_size > 0
         && part_size <= MAX_PART_BYTES
         && part_count > 0
-        && part_count == (size + part_size - 1) / part_size
+        && part_count == size.div_ceil(part_size)
 }
 
 /// The byte range of part `n` (from 1).
@@ -81,7 +81,7 @@ pub(crate) fn sha256_b64(part: &[u8]) -> String {
 
 pub(crate) fn base64(b: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((b.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
     for c in b.chunks(3) {
         let n = (c[0] as u32) << 16
             | (*c.get(1).unwrap_or(&0) as u32) << 8

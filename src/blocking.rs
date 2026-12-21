@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 
 use crate::auto::{AutoPlan, JobSizeInfo};
 use crate::client::{
-    transfer_redirects, with_tls, ClientBuilder, EstimateHook, InvokeOptions, KeyLimits,
-    RunManyOptions, Sleeper, Spend, WaitOptions, TRANSFER_CONNECT_TIMEOUT, USER_AGENT,
+    with_tls, ClientBuilder, EstimateHook, InvokeOptions, KeyLimits, RunManyOptions, Sleeper,
+    Spend, WaitOptions, TRANSFER_CONNECT_TIMEOUT, USER_AGENT,
 };
 use crate::error::{Error, Result};
 use crate::models::{Artifact, Invocation, Job, LogChunk, LogPage};
@@ -188,7 +188,7 @@ impl ClientBuilder {
         let transfer = with_tls!(reqwest::blocking::Client::builder())
             .timeout(None)
             .connect_timeout(TRANSFER_CONNECT_TIMEOUT)
-            .redirect(transfer_redirects())
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
             .build()
             .map_err(|e| Error::new(0, "config", e.to_string()))?;

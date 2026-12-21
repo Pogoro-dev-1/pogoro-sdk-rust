@@ -35,7 +35,8 @@ policy linked above, not by this repository.
 - Requests to the coordinator never follow redirects. A 3xx answer fails with
   code `redirect_refused`.
 - Presigned storage URLs never receive the key, and must be https (this
-  machine or `allow_insecure` aside). Error messages never include them.
+  machine or `allow_insecure` aside). A redirect from one is refused too.
+  Error messages never include them.
 - Use keys with limits (monthly spend, jobs per day, jobs at once, an end
   date) for automation, and the fewest scopes that work.
 

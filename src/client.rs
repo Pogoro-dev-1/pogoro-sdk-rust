@@ -330,7 +330,7 @@ pub struct ClientBuilder {
     pub(crate) gpu_enabled: Option<bool>,
     pub(crate) transfer_timeout: Duration,
     pub(crate) print_estimates: bool,
-    pub(crate) relay_wait: Option<Duration>,
+    pub(crate) relay_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for ClientBuilder {
@@ -357,7 +357,7 @@ impl ClientBuilder {
             gpu_enabled: None,
             transfer_timeout: DEFAULT_TRANSFER_TIMEOUT,
             print_estimates: true,
-            relay_wait: None,
+            relay_timeout: None,
         }
     }
 
@@ -405,9 +405,9 @@ impl ClientBuilder {
     /// How long an artifact transfer to or from a presigned storage URL may
     /// go without progress (default 60 s). There is no limit on a transfer's
     /// total time: a download fails only when no byte arrives for this long.
-    /// An upload's request (in reqwest, the body send and the wait for the
-    /// answer are one step) may take this long plus one second per 64 KiB
-    /// it sends. Connecting may take at most 30 s.
+    /// An upload shows no progress until it is answered, so its request may
+    /// take this long plus one second per 64 KiB it sends, and at least 600
+    /// s. Connecting may take at most 30 s.
     pub fn transfer_timeout(mut self, d: Duration) -> Self {
         self.transfer_timeout = d;
         self
@@ -420,14 +420,14 @@ impl ClientBuilder {
         self.print_estimates = yes;
         self
     }
-    /// The longest a relayed send ([`crate::Transfer::Relay`] and
-    /// [`crate::Transfer::Auto`]) waits for a host to take the job and join a
-    /// relay. Past it, durable inputs are left to the store copy and direct
-    /// ones fail. Default: the job's `timeout_s` plus 10 minutes, else 1
-    /// hour. A stream that is moving bytes is not cut by it; each read or
-    /// write on a relay stream still times out after 120 s idle.
-    pub fn relay_wait(mut self, d: Duration) -> Self {
-        self.relay_wait = Some(d);
+    /// The longest a whole relayed send ([`crate::Transfer::Relay`] and
+    /// [`crate::Transfer::Auto`]) may take, waiting for a host included
+    /// (default 6 hours). Past it the send stops and `submit_files` fails
+    /// with code `relay_timeout` (with [`crate::InputsMode::Durable`] the host
+    /// can still take the store copy). Apart from it, a relay stream is
+    /// dropped after 60 s with nothing moving either way.
+    pub fn relay_timeout(mut self, d: Duration) -> Self {
+        self.relay_timeout = Some(d);
         self
     }
 
@@ -446,7 +446,7 @@ impl ClientBuilder {
             allow_insecure: self.allow_insecure,
             transfer_timeout: self.transfer_timeout,
             print_estimates: self.print_estimates,
-            relay_wait: self.relay_wait,
+            relay_timeout: self.relay_timeout,
             setups: Default::default(),
             gpu_enabled: self.gpu_enabled.unwrap_or_else(|| {
                 matches!(
@@ -541,18 +541,6 @@ pub(crate) fn setup_idempotency_key(key: &str) -> String {
 )]
 pub fn fallback_idempotency_key(key: &str) -> String {
     derive_idempotency_key(key, ":cpu")
-}
-
-/// Redirects of presigned transfers: followed only to https, at most 5.
-#[cfg(any(feature = "blocking", feature = "async"))]
-pub(crate) fn transfer_redirects() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|a| {
-        if a.previous().len() >= 5 || a.url().scheme() != "https" {
-            a.stop()
-        } else {
-            a.follow()
-        }
-    })
 }
 
 /// How long a presigned transfer may go without progress, by default.

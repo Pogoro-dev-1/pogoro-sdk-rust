@@ -10,7 +10,7 @@
 - Presigned storage URLs must be `https://`. Plain http is allowed only to
   this machine or with `allow_insecure`; otherwise the call fails with code
   `insecure_url`. These URLs still never get the API key, and a redirect from
-  one is followed only to https.
+  one is refused (`redirect_refused`).
 - A storage error keeps only the S3 `<Code>` and `<Message>`. An S3 error
   body can also name the access key and the string that was signed.
 - `#![forbid(unsafe_code)]`.
@@ -45,11 +45,17 @@
     finds the same setup job instead of starting a second one. They used to
     get a random key.
   - Items of one `run_many`, or calls on one client, that need the same
-    packages share one setup job.
-  - A setup job is cancelled when the submit that started it fails for good,
-    on every path (the CPU fallback, `submit` errors, the auto path). It is
-    never cancelled while another job waits on it, or while `run_many`
-    waits out a concurrency limit.
+    packages share one setup job while it has not failed.
+  - On every path (the CPU fallback, `submit` errors, the auto path), a
+    setup job is cancelled only when all of these hold:
+    - this client made it (not a replay of an earlier key);
+    - no submitted job waits on it;
+    - no other call holds it.
+
+    So `run_many` keeps it while it waits out a concurrency limit.
+  - One edge remains. A retry with your own key after the setup job has
+    finished can answer `idempotency_key_reused`: the packages are ready by
+    then, so the body no longer names the setup job.
 - **The CPU fallback** is sent with the submit's own key. A refused submit
   stores nothing, so the key is free.
   - A GPU submit that answers `idempotency_key_reused` now tries the CPU
@@ -60,14 +66,17 @@
     not be moved at all.
   - They now go through their own HTTP client. Downloads have an idle
     timeout, `ClientBuilder::transfer_timeout` (default 60 s), and no total
-    limit. An upload may take that long plus one second per 64 KiB.
+    limit. An upload, which shows no progress until it is answered, may take
+    that long plus one second per 64 KiB, and at least 600 s.
   - Bodies are no longer copied for each try or each part.
 - **`AsyncClient`** now reads and hashes files (`submit_files`, relayed
   sends) on tokio's blocking pool instead of on the runtime's threads.
-- **Relayed sends** now wait for a host for at most
-  `ClientBuilder::relay_wait`. The default is the job's `timeout_s` plus 10
-  minutes, or 1 hour without one. They used to poll for as long as the job
-  stayed queued.
+- **Relayed sends:**
+  - A stream is dropped after 60 s with nothing moving either way. It used
+    to be 120 s.
+  - A whole send is given up after `ClientBuilder::relay_timeout` (default
+    6 hours), waiting for a host included, with code `relay_timeout`. Before,
+    a send polled for as long as the job stayed queued.
 - **Stored inputs:** when the artifact list gives a stored input's digest
   (`submit_files`, `run_binary`), the digest must match before the file is
   reused.
@@ -76,7 +85,7 @@
 
 - `download_artifact_to(id, path)` on both clients. It streams the file to
   disk through a `.part` file, renamed when complete and removed on failure.
-- `ClientBuilder::transfer_timeout`, `ClientBuilder::relay_wait` and
+- `ClientBuilder::transfer_timeout`, `ClientBuilder::relay_timeout` and
   `ClientBuilder::print_estimates(false)`, which stops auto estimates from
   being printed to stderr.
 - The README's examples compile as doctests.

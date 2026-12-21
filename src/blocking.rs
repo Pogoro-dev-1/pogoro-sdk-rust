@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::models::{Artifact, Invocation, Job, LogChunk, LogPage};
 use crate::runtimes::JobSpec;
 use crate::shared::{
-    take_page, transport_error, BoxFuture, Core, Kind, Request, Response, Transport,
+    take_page, transport_error, BoxFuture, Core, Kind, Request, Response, Tally, Transport, Written,
 };
 
 /// Run a future to its end on this thread. With the blocking transport every
@@ -111,7 +111,8 @@ impl Transport for BlockingHttp {
         &'a self,
         req: Request,
         path: &'a Path,
-    ) -> BoxFuture<'a, std::result::Result<(Response, u64), String>> {
+        limit: Option<u64>,
+    ) -> BoxFuture<'a, std::result::Result<(Response, Written), String>> {
         use std::io::{Read, Write};
         let hide = req.hide_url();
         let result = (|| {
@@ -130,7 +131,7 @@ impl Transport for BlockingHttp {
                         headers,
                         body,
                     },
-                    0,
+                    Tally::new(None).done(),
                 ));
             }
             let file = std::fs::OpenOptions::new()
@@ -139,7 +140,16 @@ impl Transport for BlockingHttp {
                 .open(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
-            let n = std::io::copy(&mut resp, &mut w).map_err(|e| read_error(e, hide))?;
+            let mut tally = Tally::new(limit);
+            let mut buf = vec![0u8; 256 << 10];
+            loop {
+                let n = resp.read(&mut buf).map_err(|e| read_error(e, hide))?;
+                if n == 0 {
+                    break;
+                }
+                tally.take(&buf[..n])?;
+                w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            }
             w.flush().map_err(|e| e.to_string())?;
             w.into_inner()
                 .map_err(|e| e.to_string())?
@@ -151,7 +161,7 @@ impl Transport for BlockingHttp {
                     headers,
                     body: vec![],
                 },
-                n,
+                tally.done(),
             ))
         })();
         Box::pin(std::future::ready(result))

@@ -272,9 +272,14 @@ job.
   retried submit finds the same one. Jobs of one `run_many` (or calls on one
   client) that need the same packages share it while it has not failed.
 - It is cancelled only when this client made it (not a replay of an earlier
-  key), no submitted job waits on it, and no other call is still using it:
-  so a refused GPU job or an error cancels a setup job no one else needs,
-  and `run_many` keeps it while it waits out a key's limit of jobs at once.
+  key, though a replay that answers its own lost first try counts as made),
+  no submitted job waits on it, and no other call is still using it. A GPU
+  submit that was refused (a 4xx) cancels a setup job no one else needs; one
+  whose answer was lost (a connection error, a 5xx, an unreadable answer)
+  does not, since the GPU job may exist. `run_many` keeps it while it waits
+  out a key's limit of jobs at once.
+- A replayed setup job that failed, was cancelled or is gone is not waited
+  on: a new one is sent with the key plus `:setup:2` (then `:3`, ...).
 - One edge remains: retrying a GPU submit with your own key after its setup
   job has finished can fail with `idempotency_key_reused`. The packages are
   ready by then, so the job's body no longer names the setup job (`after`)
@@ -312,11 +317,13 @@ Results come back in the order given. Each spec carries its own settings. A
 failed job is a result like any other. If the API key is at its limit of jobs
 at once, `run_many` waits for one to finish instead of failing. A submit or
 job read that fails for a passing reason (a connection error, 429, 5xx) is
-tried again, with the same key, for up to `timeout`; it neither fails the item
-nor cancels the others. An error that does not pass (an invalid spec, a 401,
-a job that waited past `timeout`) fails that item, and `run_many` then starts
-nothing more and cancels the jobs still running (`run_many_settled` records it
-and carries on).
+tried again, with the same key, for up to `timeout`; so is a job read whose
+answer was empty or garbled. Neither fails the item nor cancels the others.
+An error that does not pass (an invalid spec, a 400, 403 or 404, a job that
+waited past `timeout`) fails that item: `run_many` then submits nothing
+more, lets the jobs already running finish, and returns that error
+(`run_many_settled` records it and carries on). Only `max_cost_usd` cancels
+the other jobs.
 
 ## Split jobs
 
@@ -638,6 +645,8 @@ can pass it by one read's worth before it is cancelled; the error code is
 - `invoke` and `follow` cancel the job when the wait times out
   (`wait_timeout`) or passes `max_cost_usd`, and only then. Cancelling a job
   that already finished is not an error.
+- A timeout too large to add to the clock (`Duration::MAX`) means no
+  deadline; client settings are capped at a year. Nothing panics on them.
 - The wait is `InvokeOptions::timeout`, **600 s by default, queueing
   included, whatever the job's own `timeout_s`**: for a job that may run
   longer, set it (to `timeout_s` plus the time it may queue), or the job is
@@ -682,7 +691,12 @@ asked for.
 
 Artifacts (`upload_artifact`, `find_artifact`, `download_artifact`, and
 `download_artifact_to(id, path)`, which streams the file to disk instead of
-memory) and `default_project_id`. Artifact bytes go to and from presigned
+memory) and `default_project_id`. `download_artifact_to` checks the file
+against the artifact's record: it stops once the file passes the recorded
+size, keeps it only if the size and SHA-256 match (code `digest_mismatch`
+otherwise), and refuses an artifact with neither recorded (`unverifiable`).
+It writes a new temporary file next to `path` and renames it over `path`, so
+a link at `path` is replaced, never followed, and a failure leaves nothing. Artifact bytes go to and from presigned
 storage URLs, which never receive your key and must be `https://` (plain
 http only to this machine, or with `allow_insecure`); a redirect from one
 fails with code `redirect_refused`. A download has no total time limit: it

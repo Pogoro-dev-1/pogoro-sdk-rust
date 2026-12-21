@@ -76,6 +76,49 @@ const SETUP_WAIT: Duration = Duration::from_secs(120);
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// What [`Transport::download_to`] wrote: its size and SHA-256.
+pub(crate) struct Written {
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+}
+
+/// Counts and hashes what goes through it, and fails once it passes `limit`.
+pub(crate) struct Tally {
+    hash: Sha256,
+    bytes: u64,
+    limit: Option<u64>,
+}
+
+impl Tally {
+    pub fn new(limit: Option<u64>) -> Tally {
+        Tally {
+            hash: Sha256::new(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    /// Take `b`; an error once the total passes the limit.
+    pub fn take(&mut self, b: &[u8]) -> std::result::Result<(), String> {
+        self.bytes += b.len() as u64;
+        if self.limit.is_some_and(|l| self.bytes > l) {
+            return Err(format!(
+                "the file is larger than the {} bytes recorded for it; stopped",
+                self.limit.unwrap_or(0)
+            ));
+        }
+        self.hash.update(b);
+        Ok(())
+    }
+
+    pub fn done(self) -> Written {
+        Written {
+            bytes: self.bytes,
+            sha256: self.hash.finalize().into(),
+        }
+    }
+}
+
 /// Where a request goes, which decides the HTTP client and its timeouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -117,13 +160,15 @@ pub(crate) trait Transport: Send + Sync {
     fn send(&self, req: Request) -> BoxFuture<'_, std::result::Result<Response, String>>;
     fn sleep(&self, d: Duration) -> BoxFuture<'_, ()>;
     /// Send a presigned GET and write a 2xx body to `path` as it arrives (a
-    /// new file); the answer (its body empty on a 2xx, else the error body)
-    /// and the bytes written.
+    /// new file, never through a link), stopping once it passes `limit`
+    /// bytes; the answer (its body empty on a 2xx, else the error body) and
+    /// what was written.
     fn download_to<'a>(
         &'a self,
         req: Request,
         path: &'a Path,
-    ) -> BoxFuture<'a, std::result::Result<(Response, u64), String>>;
+        limit: Option<u64>,
+    ) -> BoxFuture<'a, std::result::Result<(Response, Written), String>>;
     /// Run blocking work (file reads and hashing, a relay stream's socket
     /// I/O): inline for the blocking client, on tokio's blocking pool for the
     /// async one.
@@ -251,16 +296,18 @@ impl<T: Transport> Core<T> {
         Ok(self.exchange(method, path_and_query, body, None).await?.0)
     }
 
-    /// The decoded answer, and whether it was a replay of an idempotency key.
-    /// A request with `key` is retried like a GET, since a repeat cannot make
-    /// a second job.
+    /// The decoded answer; whether it was a replay of an idempotency key; and
+    /// whether an earlier try of this request may have been stored with its
+    /// answer lost (a connection error or a 5xx before it), so that a replay
+    /// may be of this very request. A request with `key` is retried like a
+    /// GET, since a repeat cannot make a second job.
     async fn exchange(
         &self,
         method: Method,
         path_and_query: &str,
         body: Option<&Value>,
         key: Option<&str>,
-    ) -> Result<(Value, bool)> {
+    ) -> Result<(Value, bool, bool)> {
         let url = format!("{}/v1{}", self.base_url, path_and_query);
         let safe = method == Method::GET || key.is_some();
         let statuses = if key.is_some() {
@@ -270,6 +317,7 @@ impl<T: Transport> Core<T> {
         };
         let data = body.map(|b| Bytes::from(serde_json::to_vec(b).expect("json value serializes")));
         let mut attempt: u32 = 0;
+        let mut lost = false;
         loop {
             let mut headers = vec![
                 header("Authorization", format!("Bearer {}", self.token)),
@@ -307,10 +355,10 @@ impl<T: Transport> Core<T> {
                     }
                     if (200..300).contains(&status) {
                         if resp.body.is_empty() {
-                            return Ok((Value::Null, replayed));
+                            return Ok((Value::Null, replayed, lost));
                         }
                         return serde_json::from_slice(&resp.body)
-                            .map(|v| (v, replayed))
+                            .map(|v| (v, replayed, lost))
                             .map_err(|e| Error::new(status, "decode", e.to_string()));
                     }
                     let err = Error::from_body(status, &resp.body);
@@ -332,6 +380,7 @@ impl<T: Transport> Core<T> {
             if !retryable || attempt >= self.max_retries {
                 return Err(err);
             }
+            lost |= ambiguous(&err);
             let wait = retry_wait(self.retry_base, self.retry_max, attempt, retry_after);
             event!(
                 warn,
@@ -383,10 +432,9 @@ impl<T: Transport> Core<T> {
     ) -> Result<Request> {
         check_presigned_url(url, self.allow_insecure)?;
         let kind = match &body {
-            Some(b) => Kind::Upload(UPLOAD_MIN.max(
-                self.transfer_timeout
-                    + Duration::from_secs(b.len() as u64 / UPLOAD_FLOOR_BYTES_PER_S),
-            )),
+            Some(b) => Kind::Upload(UPLOAD_MIN.max(self.transfer_timeout.saturating_add(
+                Duration::from_secs(b.len() as u64 / UPLOAD_FLOOR_BYTES_PER_S),
+            ))),
             None => Kind::Download,
         };
         Ok(Request {
@@ -457,7 +505,10 @@ impl<T: Transport> Core<T> {
     ) -> Result<Job> {
         let mut held = None;
         let r = self.submit_attempt(spec, on_estimate, key, &mut held).await;
-        self.release_setup(held, r.is_ok()).await;
+        // After an answer that may have been lost the GPU job may exist, so
+        // its setup job stays.
+        let needed = r.as_ref().map_or_else(ambiguous, |_| true);
+        self.release_setup(held, needed).await;
         r
     }
 
@@ -742,7 +793,7 @@ impl<T: Transport> Core<T> {
                     YieldOnce(false).await;
                 }
                 Step::Reuse(id) => {
-                    if !self.failed(&id).await {
+                    if !self.unusable(&id).await {
                         event!(info, setup_job = %id, "using the setup job already started for these packages");
                         return Ok((id, true));
                     }
@@ -776,16 +827,23 @@ impl<T: Transport> Core<T> {
         }
     }
 
-    /// Whether a job has ended without succeeding (failed, cancelled, ...).
-    /// A read that fails says no: the job named in `after` then decides.
-    async fn failed(&self, id: &str) -> bool {
-        self.get(id).await.is_ok_and(|j| j.done() && !j.succeeded())
+    /// Whether a setup job is no use to wait on: it ended without
+    /// succeeding (failed, cancelled, ...) or the coordinator no longer knows
+    /// it (404). Any other read error says no: the job named in `after` then
+    /// decides.
+    async fn unusable(&self, id: &str) -> bool {
+        match self.get(id).await {
+            Ok(j) => j.done() && !j.succeeded(),
+            Err(e) => e.status == 404,
+        }
     }
 
     /// Submit the setup job with `{key}:setup`; its id and whether this
     /// submit made it (not a replay). A replay of a setup job that failed
     /// (or was cancelled when an earlier call with this key gave up) is no
-    /// use, so the next key (`{key}:setup2`, ...) is tried.
+    /// use, so the next key (`{key}:setup:2`, `:setup:3`, ..., hashed down
+    /// within 128 characters) is tried. A replay that answers a try whose
+    /// first answer was lost is this submit's own: made by this client.
     async fn post_setup(
         &self,
         ps: &gpu_setup::PackageSet,
@@ -798,12 +856,12 @@ impl<T: Transport> Core<T> {
             let k = if n == 1 {
                 setup_idempotency_key(key)
             } else {
-                derive_idempotency_key(key, &format!(":setup{n}"))
+                derive_idempotency_key(key, &format!(":setup:{n}"))
             };
-            let j = self
-                .post_job(job.clone(), String::new(), &k, String::new())
+            let (j, lost) = self
+                .post_job_full(job.clone(), String::new(), &k, String::new())
                 .await?;
-            if !j.replayed {
+            if !j.replayed || lost {
                 event!(
                     info,
                     setup_job = %j.id,
@@ -812,7 +870,7 @@ impl<T: Transport> Core<T> {
                 );
                 return Ok((j.id, true));
             }
-            if !self.failed(&j.id).await || n >= 4 {
+            if !self.unusable(&j.id).await || n >= 8 {
                 return Ok((j.id, false));
             }
             n += 1;
@@ -941,14 +999,26 @@ impl<T: Transport> Core<T> {
         key: &str,
         fallback: String,
     ) -> Result<Job> {
-        let (v, replayed) = self
+        Ok(self.post_job_full(body, setup_job, key, fallback).await?.0)
+    }
+
+    /// [`Core::post_job`], and whether a replay may be of this submit itself
+    /// (an earlier try's answer was lost).
+    async fn post_job_full(
+        &self,
+        body: Map<String, Value>,
+        setup_job: String,
+        key: &str,
+        fallback: String,
+    ) -> Result<(Job, bool)> {
+        let (v, replayed, lost) = self
             .exchange(Method::POST, "/jobs", Some(&Value::Object(body)), Some(key))
             .await?;
         let mut job: Job = decode(v)?;
         job.fallback = fallback;
         job.setup_job = setup_job;
         job.replayed = replayed;
-        Ok(job)
+        Ok((job, lost))
     }
 
     /// Submit a GPU job; if the coordinator refuses it for a GPU reason (no
@@ -1145,8 +1215,9 @@ impl<T: Transport> Core<T> {
         on_poll: &mut F,
         mut drain: Option<&mut Drain<'_>>,
     ) -> Result<Job> {
-        let deadline = Instant::now() + opts.timeout;
-        let mut poll = opts.poll;
+        // A timeout too long to add is no deadline.
+        let deadline = Instant::now().checked_add(opts.timeout);
+        let mut poll = opts.poll.min(opts.max_poll);
         loop {
             let job = match self.get(job_id).await {
                 Ok(j) => j,
@@ -1159,7 +1230,7 @@ impl<T: Transport> Core<T> {
                         "reading the job failed; trying again"
                     );
                     let now = Instant::now();
-                    if now >= deadline {
+                    if deadline.is_some_and(|d| now >= d) {
                         let mut t = Error::new(
                             0,
                             "wait_timeout",
@@ -1171,8 +1242,8 @@ impl<T: Transport> Core<T> {
                         t.details.insert("last_error".into(), json!(e.to_string()));
                         return Err(t);
                     }
-                    self.http.sleep(poll.min(deadline - now)).await;
-                    poll = opts.max_poll.min(poll.mul_f64(opts.backoff));
+                    self.http.sleep(nap(poll, deadline, now)).await;
+                    poll = next_poll(poll, &opts);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -1210,7 +1281,7 @@ impl<T: Transport> Core<T> {
                 return Err(e);
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|d| now >= d) {
                 let mut t = Error::new(
                     0,
                     "wait_timeout",
@@ -1219,8 +1290,8 @@ impl<T: Transport> Core<T> {
                 t.details.insert("job_id".into(), json!(job_id));
                 return Err(t);
             }
-            self.http.sleep(poll.min(deadline - now)).await;
-            poll = opts.max_poll.min(poll.mul_f64(opts.backoff));
+            self.http.sleep(nap(poll, deadline, now)).await;
+            poll = next_poll(poll, &opts);
         }
     }
 
@@ -1285,6 +1356,7 @@ impl<T: Transport> Core<T> {
                             e.details.insert("cost_micros".into(), json!(st.spent));
                             e.details.insert("limit_micros".into(), json!(l));
                             st.stop = Some(e);
+                            st.cancel_live = true;
                         }
                     }
                     st.results[i] = Some(Ok(r));
@@ -1298,9 +1370,11 @@ impl<T: Transport> Core<T> {
                     }
                 }
             }
+            // Only the batch's cost limit cancels the other items' jobs; an
+            // item's error stops new submits and lets the running ones end.
             let ids: Vec<String> = {
                 let st = batch.lock();
-                if st.stop.is_some() {
+                if st.cancel_live {
                     st.live.iter().cloned().collect()
                 } else {
                     vec![]
@@ -1326,13 +1400,16 @@ impl<T: Transport> Core<T> {
         // A submit that keeps failing for a passing reason (past its own
         // retries) is tried again, with the same key, for as long as the job
         // could wait.
-        let until = Instant::now() + opts.timeout;
+        let until = Instant::now().checked_add(opts.timeout);
+        // Whether a try failed in a way that may have stored the job: then
+        // its setup job is never cancelled.
+        let mut maybe_stored = false;
         // The setup job this item holds: kept across tries, released once
         // its job is submitted or it gives up.
         let mut owned = None;
         let job = loop {
             if batch.lock().stop.is_some() {
-                self.release_setup(owned, false).await;
+                self.release_setup(owned, maybe_stored).await;
                 return Ok(None);
             }
             let hook = opts
@@ -1351,7 +1428,8 @@ impl<T: Transport> Core<T> {
                     self.http.sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_secs(30));
                 }
-                Err(e) if transient(&e) && Instant::now() + delay < until => {
+                Err(e) if transient(&e) && before(until, delay) => {
+                    maybe_stored |= ambiguous(&e);
                     event!(
                         warn,
                         status = e.status,
@@ -1363,7 +1441,8 @@ impl<T: Transport> Core<T> {
                     delay = (delay * 2).min(Duration::from_secs(30));
                 }
                 Err(e) => {
-                    self.release_setup(owned, false).await;
+                    let needed = maybe_stored || ambiguous(&e);
+                    self.release_setup(owned, needed).await;
                     return Err(e);
                 }
             }
@@ -1829,7 +1908,32 @@ impl<T: Transport> Core<T> {
     /// Write an artifact's file to `path` as it arrives, without holding it in
     /// memory: first to a `.part` file next to it, renamed to `path` once
     /// complete (and removed on failure). The bytes written.
+    ///
+    /// The artifact's record must give its size or its SHA-256: the download
+    /// stops once it passes the size, and is kept only if its size and
+    /// SHA-256 match what is recorded.
     pub async fn download_artifact_to(&self, artifact_id: &str, path: &Path) -> Result<u64> {
+        let record = self
+            .request(
+                Method::GET,
+                &format!("/artifacts/{}", enc(artifact_id)),
+                None,
+            )
+            .await?;
+        let size = record.get("size_bytes").and_then(Value::as_u64);
+        let sha = record
+            .get("digest")
+            .and_then(Value::as_str)
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .map(str::to_ascii_lowercase)
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if size.is_none() && sha.is_none() {
+            return Err(Error::new(
+                0,
+                "unverifiable",
+                format!("artifact {artifact_id} has no recorded size or SHA-256 to check a download against; download_artifact reads it into memory instead"),
+            ));
+        }
         let url = self.artifact_url(artifact_id).await?;
         let req = self.presigned(Method::GET, &url, vec![], None)?;
         let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -1840,7 +1944,9 @@ impl<T: Transport> Core<T> {
                 format!("download to {}: name a file", path.display()),
             ));
         }
-        name.push(format!(".{}.part", std::process::id()));
+        // A name no one else uses, made new (never through a link), then
+        // renamed over `path` (which replaces a link, not its target).
+        name.push(format!(".{}.part", &new_idempotency_key()[..12]));
         let tmp = path.with_file_name(name);
         let io = |e: std::io::Error| {
             Error::new(
@@ -1849,8 +1955,8 @@ impl<T: Transport> Core<T> {
                 format!("download to {}: {e}", path.display()),
             )
         };
-        let got = self.http.download_to(req, &tmp).await;
-        let (resp, n) = match got {
+        let got = self.http.download_to(req, &tmp, size).await;
+        let (resp, w) = match got {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
@@ -1861,6 +1967,27 @@ impl<T: Transport> Core<T> {
             let _ = std::fs::remove_file(&tmp);
             return Err(storage_answer_error(&resp, &url));
         }
+        let got_sha = hex(&w.sha256);
+        let wrong = if size.is_some_and(|s| s != w.bytes) {
+            Some(format!(
+                "{} bytes, not the {} recorded",
+                w.bytes,
+                size.unwrap_or(0)
+            ))
+        } else if sha.as_deref().is_some_and(|s| s != got_sha) {
+            Some("its SHA-256 is not the one recorded".to_string())
+        } else {
+            None
+        };
+        if let Some(why) = wrong {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::new(
+                0,
+                "digest_mismatch",
+                format!("artifact {artifact_id}: the download is {why}; nothing was kept"),
+            ));
+        }
+        let n = w.bytes;
         let (from, to) = (tmp.clone(), path.to_path_buf());
         let moved = self
             .http
@@ -1944,6 +2071,8 @@ struct BatchState {
     results: Vec<Option<Result<Invocation>>>,
     spent: i64,
     stop: Option<Error>,
+    /// The stop cancels the jobs still running (the cost limit).
+    cancel_live: bool,
     live: HashSet<String>,
 }
 
@@ -2090,11 +2219,48 @@ impl Ready {
 }
 
 /// An error that may pass if the same request is made again a little later:
-/// a connection error, 429 (not a limit) or 5xx.
+/// a connection error, 429 (not a limit), 5xx, or an answer that could not be
+/// read (an empty or garbled 2xx).
 fn transient(e: &Error) -> bool {
     e.code == "connection"
+        || e.code == "decode"
         || (e.status == 429 && !NO_RETRY_CODES.contains(&e.code.as_str()))
         || e.status >= 500
+}
+
+/// A failed request that the server may still have carried out, its answer
+/// lost: a connection error or timeout, a 5xx, or an unreadable 2xx. A 4xx
+/// is a refusal (a refused submit stores nothing).
+fn ambiguous(e: &Error) -> bool {
+    e.code == "connection" || e.code == "decode" || e.status >= 500
+}
+
+/// Whether waiting `delay` more still ends before `until` (None: never).
+fn before(until: Option<Instant>, delay: Duration) -> bool {
+    match until {
+        None => true,
+        Some(u) => Instant::now().checked_add(delay).is_some_and(|t| t < u),
+    }
+}
+
+/// How long to sleep before the next poll: `poll`, but not past the deadline.
+fn nap(poll: Duration, deadline: Option<Instant>, now: Instant) -> Duration {
+    match deadline {
+        Some(d) => poll.min(d.saturating_duration_since(now)),
+        None => poll,
+    }
+}
+
+/// The next poll interval: times `backoff`, at most `max_poll`. A backoff
+/// that is not a positive number keeps the interval; nothing here panics.
+fn next_poll(poll: Duration, opts: &WaitOptions) -> Duration {
+    let b = opts.backoff;
+    if !b.is_finite() || b <= 0.0 {
+        return poll.min(opts.max_poll);
+    }
+    Duration::try_from_secs_f64(poll.as_secs_f64() * b)
+        .unwrap_or(opts.max_poll)
+        .min(opts.max_poll)
 }
 
 /// How long to wait before retry `attempt` (from 0): `retry_base` doubling,
@@ -2308,6 +2474,28 @@ mod tests {
     }
 
     #[test]
+    fn polls_never_overflow() {
+        let opts = |backoff: f64, max_poll: Duration| WaitOptions {
+            timeout: Duration::MAX,
+            poll: Duration::MAX,
+            backoff,
+            max_poll,
+        };
+        for b in [f64::NAN, f64::INFINITY, -1.0, 0.0, 1e300, 1.5] {
+            for m in [Duration::ZERO, Duration::from_secs(15), Duration::MAX] {
+                let o = opts(b, m);
+                assert!(next_poll(Duration::from_secs(10), &o) <= m);
+                assert!(next_poll(Duration::MAX, &o) <= m);
+            }
+        }
+        let now = Instant::now();
+        assert_eq!(nap(Duration::MAX, None, now), Duration::MAX);
+        assert_eq!(nap(Duration::from_secs(5), Some(now), now), Duration::ZERO);
+        assert!(before(None, Duration::MAX));
+        assert!(!before(Some(now), Duration::MAX));
+    }
+
+    #[test]
     fn presigned_urls_must_be_https() {
         assert!(check_presigned_url("https://store.example/a?X-Amz-Signature=s", false).is_ok());
         assert!(check_presigned_url("http://127.0.0.1:9/a", false).is_ok());
@@ -2344,7 +2532,12 @@ mod tests {
         assert!(transient(&Error::new(429, "rate_limited", "")));
         assert!(!transient(&Error::new(429, "quota_exceeded", "")));
         assert!(!transient(&Error::new(404, "not_found", "")));
-        assert!(!transient(&Error::new(0, "decode", "")));
+        assert!(transient(&Error::new(200, "decode", "")));
+        assert!(!transient(&Error::new(0, "invalid_request", "")));
+        assert!(ambiguous(&Error::new(0, "connection", "")));
+        assert!(ambiguous(&Error::new(502, "bad_gateway", "")));
+        assert!(!ambiguous(&Error::new(402, "payment_required", "")));
+        assert!(!ambiguous(&Error::new(429, "rate_limited", "")));
     }
 
     #[test]

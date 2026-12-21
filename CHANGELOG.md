@@ -2,6 +2,14 @@
 
 ## 0.4.2 (unreleased)
 
+### Upgrading
+
+- The CPU fallback's key changed from `<key>:cpu` to the submit's own key.
+  Take a message handled on 0.4.1 or earlier whose GPU job fell back to
+  CPUs. If it is delivered again on 0.4.2, the new key names no job, so a
+  second CPU job can start. Drain such retries before upgrading, or give
+  them new keys.
+
 ### Security
 
 - The coordinator client no longer follows redirects. A 3xx fails with code
@@ -37,9 +45,16 @@
   - Such a read is now retried with backoff until the wait's timeout. Only
     `wait_timeout` (and the cost limit, as before) cancels.
   - 401, 403 and 404 return at once and leave the job running.
+  - An empty or garbled status answer is waited out the same way.
   - `run_many` also retries a submit that fails this way, with the same key,
     for up to its `timeout`. So one passing error no longer fails the batch
     or cancels its other jobs.
+  - An item that fails for good (400, 403, 404, its own timeout) stops new
+    submits, but no longer cancels the other items' running jobs; only
+    `max_cost_usd` does.
+- **Timeouts:** values too large for the clock (`Duration::MAX`) no longer
+  overflow or panic. Such a wait has no deadline, and client settings are
+  capped at a year.
 - **Setup jobs:**
   - They are now sent with the key `<submit key>:setup`, so a retried submit
     finds the same setup job instead of starting a second one. They used to
@@ -53,6 +68,12 @@
     - no other call holds it.
 
     So `run_many` keeps it while it waits out a concurrency limit.
+  - A replayed setup job that failed, was cancelled or is gone is not
+    waited on. A new one is sent with `<key>:setup:2`, then `:3`, and so on.
+  - Only a refusal (4xx) cancels the setup job. A lost answer (a connection
+    error, a 5xx, an unreadable answer) does not, since the GPU job may
+    exist. A replay that answers the setup submit's own lost first try
+    counts as made by this client.
   - One edge remains. A retry with your own key after the setup job has
     finished can answer `idempotency_key_reused`: the packages are ready by
     then, so the body no longer names the setup job.
@@ -84,7 +105,14 @@
 ### Added
 
 - `download_artifact_to(id, path)` on both clients. It streams the file to
-  disk through a `.part` file, renamed when complete and removed on failure.
+  disk through a new temporary file, renamed when complete, so a link at
+  `path` is replaced and never followed. It checks the file against the
+  artifact's record:
+  - It stops past the recorded size.
+  - It keeps the file only if the size and SHA-256 match.
+  - It refuses an artifact with neither recorded.
+
+  Nothing is left behind on failure.
 - `ClientBuilder::transfer_timeout`, `ClientBuilder::relay_timeout` and
   `ClientBuilder::print_estimates(false)`, which stops auto estimates from
   being printed to stderr.

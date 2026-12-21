@@ -379,7 +379,7 @@ fn download_artifact_to_streams_to_a_file() {
         .client
         .download_artifact_to("a-missing", &missing)
         .unwrap_err();
-    assert_eq!(e.code, "storage");
+    assert_eq!(e.status, 404);
     assert!(!missing.exists());
     let left: Vec<_> = std::fs::read_dir(&d).unwrap().collect();
     assert_eq!(left.len(), 1, "no .part file is left");
@@ -484,4 +484,251 @@ fn a_retried_item_keeps_its_setup_job_and_so_its_body() {
     );
     assert_eq!(gpu[0]["after"], json!(["j1"]));
     assert!(s.cancelled.is_empty());
+}
+
+// -- found by review ------------------------------------------------------------
+
+fn queued(id: &str, replayed: bool) -> Step {
+    let h = if replayed {
+        vec![("Idempotent-Replayed", "true")]
+    } else {
+        vec![]
+    };
+    Step::Answer(201, json!({"id": id, "status": "queued", "image": "i"}), h)
+}
+
+#[test]
+fn a_replayed_setup_job_that_was_cancelled_is_not_waited_on() {
+    // An earlier call with this key gave up and cancelled its setup job: the
+    // replay of `k:setup` names a dead job, so `k:setup:2` makes a new one.
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.script.push_back(queued("j9", true));
+        s.status.insert("j9".into(), "cancelled".into());
+    }
+    let job = f.client.submit(&gpu_spec(0).idempotency_key("k")).unwrap();
+    let keys: Vec<_> = f.submits().into_iter().map(|s| s.key.unwrap()).collect();
+    assert_eq!(keys, ["k:setup", "k:setup:2", "k"]);
+    assert_eq!(job.setup_job, "j2");
+    assert_eq!(f.posts().last().unwrap()["after"], json!(["j2"]));
+}
+
+#[test]
+fn an_ambiguous_gpu_submit_failure_keeps_the_setup_job() {
+    // The GPU job may be stored (its answers lost), so its setup job stays.
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.script.push_back(queued("j1", false));
+        for _ in 0..4 {
+            s.script.push_back(unavailable());
+        }
+    }
+    let e = f.client.submit(&gpu_spec(0)).unwrap_err();
+    assert_eq!(e.status, 503);
+    assert!(f.st().cancelled.is_empty());
+    // A refusal (402) is definite: nothing was stored, so it is cancelled.
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.script.push_back(queued("j1", false));
+        s.script
+            .push_back(err(402, "payment_required", "add credit"));
+    }
+    f.client.submit(&gpu_spec(0)).unwrap_err();
+    assert_eq!(f.st().cancelled, ["j1"]);
+}
+
+#[test]
+fn a_setup_job_whose_first_answer_was_lost_counts_as_ours() {
+    // The setup submit's answer is lost; the retry replays it. That replay is
+    // this client's own job, so a definite refusal later cancels it.
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.script.push_back(Step::Drop);
+        s.script.push_back(queued("j1", true));
+        s.script
+            .push_back(err(400, "invalid_request", "bad env name"));
+    }
+    f.client.submit(&gpu_spec(0)).unwrap_err();
+    assert_eq!(f.st().cancelled, ["j1"]);
+}
+
+#[test]
+fn an_empty_or_garbled_status_answer_is_waited_out() {
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.job_gets.push_back(Step::Answer(200, Value::Null, vec![]));
+        s.job_gets
+            .push_back(Step::Answer(200, json!("garbled"), vec![]));
+        s.job_gets
+            .push_back(Step::Answer(200, json!({"no": "id"}), vec![]));
+    }
+    let r = f.client.follow("j1", InvokeOptions::default()).unwrap();
+    assert!(r.ok());
+    assert!(f.st().cancelled.is_empty());
+}
+
+#[test]
+fn one_item_failing_does_not_cancel_the_others() {
+    // Whichever item gets j1 can no longer read it (403); the other keeps
+    // running until it succeeds, and is not cancelled.
+    let (url, st) = common::start();
+    let s2 = st.clone();
+    let naps = Arc::new(Mutex::new(0u32));
+    let client = pogoro::Client::builder(&url, "k")
+        .gpu_enabled(false)
+        .sleep(move |_| {
+            let mut n = naps.lock().unwrap();
+            *n += 1;
+            if *n == 30 {
+                s2.lock()
+                    .unwrap()
+                    .status
+                    .insert("j2".into(), "succeeded".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        })
+        .build()
+        .unwrap();
+    {
+        let mut s = st.lock().unwrap();
+        s.job_errors.insert("j1".into(), 403);
+        s.status.insert("j2".into(), "running".into());
+    }
+    let specs = [JobSpec::shell("echo a"), JobSpec::shell("echo b")];
+    let e = client
+        .run_many(
+            &specs,
+            RunManyOptions {
+                parallel: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(e.status, 403);
+    let s = st.lock().unwrap();
+    assert!(s.cancelled.is_empty(), "{:?}", s.cancelled);
+    assert_eq!(s.status["j2"], "succeeded", "the other item ran to its end");
+}
+
+#[test]
+fn bounded_output_keeps_only_the_tail_of_a_big_chunk() {
+    let f = Fake::new();
+    f.st().logs.insert("j1".into(), "head αβγδεζ".into());
+    let r = f
+        .client
+        .follow(
+            "j1",
+            InvokeOptions {
+                max_output_bytes: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r.output, "εζ");
+    assert!(r.truncated);
+}
+
+#[test]
+fn absurd_timeouts_neither_overflow_nor_panic() {
+    let f = Fake::with(|b| {
+        b.timeout(Duration::MAX)
+            .retry_base(Duration::MAX)
+            .retry_max(Duration::MAX)
+            .transfer_timeout(Duration::MAX)
+    });
+    f.st().job_gets.push_back(running("j1"));
+    f.st().job_gets.push_back(unavailable());
+    let r = f
+        .client
+        .follow(
+            "j1",
+            InvokeOptions {
+                timeout: Duration::MAX,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(r.ok());
+    f.st().job_gets.push_back(running("j1"));
+    let job = f
+        .client
+        .wait_with(
+            "j1",
+            pogoro::WaitOptions {
+                timeout: Duration::MAX,
+                poll: Duration::MAX,
+                backoff: f64::NAN,
+                max_poll: Duration::MAX,
+            },
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(job.succeeded());
+    let id = f
+        .client
+        .upload_artifact("proj-1", "t.bin", "v1", b"tiny")
+        .unwrap();
+    assert_eq!(f.client.download_artifact(&id).unwrap(), b"tiny");
+    let specs = [JobSpec::shell("echo a")];
+    let rs = f
+        .client
+        .run_many(
+            &specs,
+            RunManyOptions {
+                timeout: Duration::MAX,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(rs[0].ok());
+}
+
+#[test]
+fn downloads_are_checked_against_the_record() {
+    let f = Fake::new();
+    let id = f
+        .client
+        .upload_artifact("proj-1", "d.bin", "v1", &[7u8; 4096])
+        .unwrap();
+    let d = temp("check");
+    // Bigger than recorded: stopped, nothing kept.
+    f.st().record_size = Some(1000);
+    let out = d.join("d.bin");
+    let e = f.client.download_artifact_to(&id, &out).unwrap_err();
+    assert!(e.message.contains("larger"), "{e}");
+    assert!(!out.exists());
+    // Smaller than recorded: refused at the end.
+    f.st().record_size = Some(5000);
+    let e = f.client.download_artifact_to(&id, &out).unwrap_err();
+    assert_eq!(e.code, "digest_mismatch");
+    assert!(!out.exists());
+    // No size and no digest to check with: refused before the download.
+    f.st().record_size = None;
+    f.st().bare_records = true;
+    let e = f.client.download_artifact_to(&id, &out).unwrap_err();
+    assert_eq!(e.code, "unverifiable");
+    f.st().bare_records = false;
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "no partial file");
+    // A link at the destination is replaced, its target left alone.
+    #[cfg(unix)]
+    {
+        let target = d.join("target.txt");
+        std::fs::write(&target, "keep me").unwrap();
+        let link = d.join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        f.client.download_artifact_to(&id, &link).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        assert!(!std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&link).unwrap(), vec![7u8; 4096]);
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

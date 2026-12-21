@@ -78,6 +78,12 @@ pub struct St {
     pub job_gets: VecDeque<Step>,
     /// Presigned GETs and PUTs answer with a redirect.
     pub storage_redirect: bool,
+    /// GET /v1/artifacts/<id> answers without a digest or size.
+    pub bare_records: bool,
+    /// GET /v1/artifacts/<id> gives this size instead of the real one.
+    pub record_size: Option<u64>,
+    /// Job id to an error status every GET /v1/jobs/<id> answers.
+    pub job_errors: HashMap<String, u16>,
 }
 
 /// Start the fake coordinator: its URL and its state.
@@ -322,6 +328,30 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                 .collect();
             (200, json!({ "artifacts": list }), vec![])
         }
+        "GET" if path.starts_with("/v1/artifacts/") && path.matches('/').count() == 3 => {
+            let name = seg(3)[2..].to_string();
+            match s.uploads.get(&name) {
+                None => (
+                    404,
+                    json!({"error": {"code": "not_found", "message": "no"}}),
+                    vec![],
+                ),
+                Some(_) if s.bare_records => (200, json!({"id": seg(3), "name": name}), vec![]),
+                Some(data) => {
+                    use sha2::Digest;
+                    let digest: String = sha2::Sha256::digest(data)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    let size = s.record_size.unwrap_or(data.len() as u64);
+                    (
+                        200,
+                        json!({"id": seg(3), "name": name, "digest": format!("sha256:{digest}"), "size_bytes": size}),
+                        vec![],
+                    )
+                }
+            }
+        }
         "GET" if path.starts_with("/v1/artifacts/") && path.ends_with("/get") => {
             let name = seg(3)[2..].to_string();
             (200, json!({"url": format!("{url}/blob/{name}")}), vec![])
@@ -371,6 +401,18 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                 json!([])
             };
             (200, json!({"chunks": chunks, "next_seq": 1}), vec![])
+        }
+        "GET"
+            if path.starts_with("/v1/jobs/")
+                && !path.ends_with("/logs")
+                && s.job_errors.contains_key(&seg(3)) =>
+        {
+            let code = s.job_errors[&seg(3)];
+            (
+                code,
+                json!({"error": {"code": "no", "message": "refused"}}),
+                vec![],
+            )
         }
         "GET" if path.starts_with("/v1/jobs/") && !s.job_gets.is_empty() => {
             match s.job_gets.pop_front() {

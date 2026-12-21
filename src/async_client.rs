@@ -21,7 +21,8 @@ use crate::error::{Error, Result};
 use crate::models::{Artifact, Invocation, Job, LogChunk, LogPage};
 use crate::runtimes::JobSpec;
 use crate::shared::{
-    take_page, transport_error, Batch, BoxFuture, Core, Kind, Request, Response, Transport,
+    take_page, transport_error, Batch, BoxFuture, Core, Kind, Request, Response, Tally, Transport,
+    Written,
 };
 
 /// reqwest's async clients and tokio's timer.
@@ -59,7 +60,8 @@ impl Transport for AsyncHttp {
         &'a self,
         req: Request,
         path: &'a Path,
-    ) -> BoxFuture<'a, std::result::Result<(Response, u64), String>> {
+        limit: Option<u64>,
+    ) -> BoxFuture<'a, std::result::Result<(Response, Written), String>> {
         Box::pin(async move {
             use tokio::io::AsyncWriteExt;
             let hide = req.hide_url();
@@ -84,7 +86,7 @@ impl Transport for AsyncHttp {
                         headers,
                         body,
                     },
-                    0,
+                    Tally::new(None).done(),
                 ));
             }
             let mut file = tokio::fs::OpenOptions::new()
@@ -93,10 +95,10 @@ impl Transport for AsyncHttp {
                 .open(path)
                 .await
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            let mut n = 0u64;
+            let mut tally = Tally::new(limit);
             while let Some(c) = resp.chunk().await.map_err(|e| transport_error(e, hide))? {
+                tally.take(&c)?;
                 file.write_all(&c).await.map_err(|e| e.to_string())?;
-                n += c.len() as u64;
             }
             file.flush().await.map_err(|e| e.to_string())?;
             file.sync_all().await.map_err(|e| e.to_string())?;
@@ -106,7 +108,7 @@ impl Transport for AsyncHttp {
                     headers,
                     body: vec![],
                 },
-                n,
+                tally.done(),
             ))
         })
     }

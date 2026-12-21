@@ -365,7 +365,7 @@ impl ClientBuilder {
     /// Transfers to and from presigned storage URLs use
     /// [`ClientBuilder::transfer_timeout`] instead.
     pub fn timeout(mut self, d: Duration) -> Self {
-        self.timeout = d;
+        self.timeout = clamp(d);
         self
     }
     /// Extra attempts after a failed request that may be retried (default 3).
@@ -375,12 +375,12 @@ impl ClientBuilder {
     }
     /// The first wait before a retry; it doubles on each one (default 500 ms).
     pub fn retry_base(mut self, d: Duration) -> Self {
-        self.retry_base = d;
+        self.retry_base = clamp(d);
         self
     }
     /// The longest wait before a retry (default 10 s).
     pub fn retry_max(mut self, d: Duration) -> Self {
-        self.retry_max = d;
+        self.retry_max = clamp(d);
         self
     }
     /// Sleep with this function instead of the thread's (or, for an async
@@ -409,7 +409,7 @@ impl ClientBuilder {
     /// take this long plus one second per 64 KiB it sends, and at least 600
     /// s. Connecting may take at most 30 s.
     pub fn transfer_timeout(mut self, d: Duration) -> Self {
-        self.transfer_timeout = d;
+        self.transfer_timeout = clamp(d);
         self
     }
     /// Whether an [`crate::JobSpec::auto`] submit without an `on_estimate`
@@ -427,7 +427,7 @@ impl ClientBuilder {
     /// can still take the store copy). Apart from it, a relay stream is
     /// dropped after 60 s with nothing moving either way.
     pub fn relay_timeout(mut self, d: Duration) -> Self {
-        self.relay_timeout = Some(d);
+        self.relay_timeout = Some(clamp(d));
         self
     }
 
@@ -541,6 +541,12 @@ pub(crate) fn setup_idempotency_key(key: &str) -> String {
 )]
 pub fn fallback_idempotency_key(key: &str) -> String {
     derive_idempotency_key(key, ":cpu")
+}
+
+/// A client setting longer than a year is a year: deadlines are added to
+/// the clock, which must not overflow.
+fn clamp(d: Duration) -> Duration {
+    d.min(Duration::from_secs(365 * 24 * 3600))
 }
 
 /// How long a presigned transfer may go without progress, by default.

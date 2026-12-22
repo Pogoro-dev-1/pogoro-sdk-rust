@@ -231,6 +231,10 @@ impl<T: Transport> Core<T> {
         files: &[Upload],
         opts: &TransferOptions,
     ) -> Result<Job> {
+        // A key that would be refused is refused before anything is uploaded.
+        if let Some(k) = spec.key() {
+            crate::client::check_job_key(k)?;
+        }
         let mut locals = Vec::with_capacity(files.len());
         for f in files {
             if f.path.trim().is_empty() {

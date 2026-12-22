@@ -99,6 +99,12 @@ pub struct St {
     pub stored: HashMap<String, (Vec<u8>, u16, Value)>,
     /// Job id to the cost its reads give (`running_cost_micros`).
     pub costs: HashMap<String, i64>,
+    /// Answers for one-byte (ranged) storage reads, in order, before the
+    /// usual one: a status and body, or status 0 to close the connection.
+    pub blob_faults: VecDeque<(u16, &'static str)>,
+    /// Statuses GET /v1/artifacts/<id>/get answers, in order, before the
+    /// usual one.
+    pub get_faults: VecDeque<u16>,
 }
 
 /// Start the fake coordinator: its URL and its state.
@@ -312,8 +318,15 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
         }
         "POST" if path == "/v1/jobs" => {
             let key = s.seen.last().and_then(|x| x.key.clone());
+            // As the coordinator does: a key with no record is answered with
+            // the job stored under `<key>:cpu` (0.4.1's CPU fallback key).
             let stored = match (&key, s.idem) {
-                (Some(k), true) => s.stored.get(k).cloned(),
+                (Some(k), true) => s.stored.get(k).cloned().or_else(|| {
+                    s.stored
+                        .get(&format!("{k}:cpu"))
+                        .cloned()
+                        .map(|(_, code, out)| (raw_body.clone(), code, out))
+                }),
                 _ => None,
             };
             match s.script.pop_front() {
@@ -409,6 +422,18 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                 }
             }
         }
+        "GET"
+            if path.starts_with("/v1/artifacts/")
+                && path.ends_with("/get")
+                && !s.get_faults.is_empty() =>
+        {
+            let code = s.get_faults.pop_front().unwrap();
+            (
+                code,
+                json!({"error": {"code": "unavailable", "message": "deploy"}}),
+                vec![],
+            )
+        }
         "GET" if path.starts_with("/v1/artifacts/") && path.ends_with("/get") => {
             let name = seg(3)[2..].to_string();
             (200, json!({"url": format!("{url}/blob/{name}")}), vec![])
@@ -427,6 +452,21 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                 );
                 let _ = w.write_all(&data);
                 return;
+            }
+            if ranged {
+                if let Some((code, body)) = s.blob_faults.pop_front() {
+                    drop(s);
+                    if code == 0 {
+                        return; // the connection closes unanswered
+                    }
+                    let mut w = stream;
+                    let _ = write!(
+                        w,
+                        "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    return;
+                }
             }
             let code = *s.artifacts.get(name).unwrap_or(&404);
             drop(s);

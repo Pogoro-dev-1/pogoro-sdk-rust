@@ -516,9 +516,12 @@ pub fn check_idempotency_key(key: &str) -> Result<&str> {
     }
 }
 
-/// A job submit's own key: [`check_idempotency_key`], and not starting
-/// with `pgr-setup:`, the prefix of setup jobs' keys, so a key of yours never
-/// names a setup job.
+/// A job submit's own key: [`check_idempotency_key`], not starting with
+/// `pgr-setup:`, the prefix of setup jobs' keys, so a key of yours never
+/// names a setup job, and not ending with `:cpu`: the coordinator answers a
+/// key it has no record of with the job stored under `<key>:cpu` (where
+/// 0.4.1 and earlier kept the CPU fallback), so keys `a:cpu` and `a` could
+/// name one job.
 pub(crate) fn check_job_key(key: &str) -> Result<&str> {
     let key = check_idempotency_key(key)?;
     if key.starts_with(crate::shared::SETUP_KEY_PREFIX) {
@@ -528,8 +531,18 @@ pub(crate) fn check_job_key(key: &str) -> Result<&str> {
             "idempotency_key may not start with pgr-setup:, the prefix the SDK sends setup jobs with",
         ));
     }
+    if key.ends_with(CPU_KEY_SUFFIX) {
+        return Err(Error::new(
+            0,
+            "invalid_request",
+            "idempotency_key may not end with :cpu: the coordinator answers a key it has no record of with the job stored under <key>:cpu",
+        ));
+    }
     Ok(key)
 }
+
+/// The suffix of the coordinator's CPU fallback keys.
+const CPU_KEY_SUFFIX: &str = ":cpu";
 
 /// The key `{key}{suffix}`, or, when that is over 128 characters, the
 /// SHA-256 (hex) of `key` with the suffix: the same each time for the same
@@ -549,7 +562,7 @@ pub(crate) fn derive_idempotency_key(key: &str, suffix: &str) -> String {
     note = "the CPU fallback is now sent with the submit's own key; this is no longer used"
 )]
 pub fn fallback_idempotency_key(key: &str) -> String {
-    derive_idempotency_key(key, ":cpu")
+    derive_idempotency_key(key, CPU_KEY_SUFFIX)
 }
 
 /// A client setting longer than a year is a year: deadlines are added to

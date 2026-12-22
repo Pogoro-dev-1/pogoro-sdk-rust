@@ -509,6 +509,9 @@ async fn an_aborted_async_submit_leaves_the_setup_job_running() {
 fn clients_and_items_with_the_same_packages_send_one_setup_key() {
     let f = Fake::new();
     f.st().idem = true;
+    // The setup job is still running: a succeeded one would need its
+    // packages stored to be reused.
+    f.st().status.insert("j1".into(), "running".into());
     f.client
         .run_many(
             &[
@@ -549,6 +552,10 @@ fn clients_and_items_with_the_same_packages_send_one_setup_key() {
 async fn concurrent_first_calls_share_one_setup_request() {
     let (url, st) = common::start();
     st.lock().unwrap().idem = true;
+    st.lock()
+        .unwrap()
+        .status
+        .insert("j1".into(), "queued".into());
     let c = pogoro::AsyncClient::builder(&url, "k")
         .gpu_enabled(false)
         .build_async()

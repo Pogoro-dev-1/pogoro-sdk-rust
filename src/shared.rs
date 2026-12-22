@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -248,11 +248,18 @@ pub(crate) struct Core<T> {
 /// A setup job of [`Core::setups`].
 #[derive(Debug, Clone)]
 pub(crate) enum Slot {
-    /// Being looked up by another call: wait for it.
-    Pending,
+    /// Being looked up by another call (lookup `n`): wait for it.
+    Pending(u64),
     /// Its id.
     Ready(String),
+    /// Lookup `n` failed with this error: the calls that waited on it get
+    /// it; a later call looks up again.
+    Failed(u64, Error),
 }
+
+/// Numbers [`Slot::Pending`] lookups, so a waiter takes only its own
+/// lookup's error.
+static LOOKUPS: AtomicU64 = AtomicU64::new(1);
 
 /// A GPU job's body and its setup job's id ("" when none).
 pub(crate) struct Ready {
@@ -285,11 +292,12 @@ impl Drop for PartFile {
     }
 }
 
-/// Removes a [`Slot::Pending`] that never became ready (an error, or a
-/// dropped future), so no other call waits on it.
+/// Removes a [`Slot::Pending`] whose lookup ended without an answer (a
+/// dropped future), so a waiting call looks up itself.
 struct PendingSlot<'a> {
     map: &'a Mutex<HashMap<String, Slot>>,
     key: String,
+    n: u64,
     done: bool,
 }
 
@@ -297,7 +305,7 @@ impl Drop for PendingSlot<'_> {
     fn drop(&mut self) {
         if !self.done {
             let mut m = self.map.lock().unwrap_or_else(|p| p.into_inner());
-            if matches!(m.get(&self.key), Some(Slot::Pending)) {
+            if matches!(m.get(&self.key), Some(Slot::Pending(n)) if *n == self.n) {
                 m.remove(&self.key);
             }
         }
@@ -785,28 +793,38 @@ impl<T: Transport> Core<T> {
     /// The setup job for `p`, shared by every call with the same packages:
     /// its key comes from its body ([`setup_request`]), so calls, batch
     /// items, retries and other processes all replay one job. Concurrent
-    /// calls on this client share one request ([`Core::setups`]). A setup
-    /// job is never cancelled.
+    /// calls on this client share one request ([`Core::setups`]): those
+    /// waiting on it get its id or its error. A remembered id is read again
+    /// before it is used, and dropped when its job is no use (see
+    /// [`Core::setup_dead`]). A setup job is never cancelled.
     async fn setup_for(&self, p: &Pkgs) -> Result<String> {
         enum Step {
-            Claim,
+            Claim(u64),
             Wait,
             Reuse(String),
+            Fail(Error),
             Alone,
         }
         let (body, key) = setup_request(p)?;
         let since = Instant::now();
+        // The lookup this call waits on.
+        let mut waiting: Option<u64> = None;
         loop {
             let step = {
                 let mut m = self.lock_setups();
                 let step = match m.get(&key) {
-                    None => Step::Claim,
-                    Some(Slot::Pending) if since.elapsed() < SETUP_WAIT => Step::Wait,
-                    Some(Slot::Pending) => Step::Alone,
+                    Some(Slot::Pending(n)) if since.elapsed() < SETUP_WAIT => {
+                        waiting = Some(*n);
+                        Step::Wait
+                    }
+                    Some(Slot::Pending(_)) => Step::Alone,
                     Some(Slot::Ready(id)) => Step::Reuse(id.clone()),
+                    Some(Slot::Failed(n, e)) if waiting == Some(*n) => Step::Fail(e.clone()),
+                    // None, or a failure from before this call.
+                    _ => Step::Claim(LOOKUPS.fetch_add(1, Ordering::Relaxed)),
                 };
-                if matches!(step, Step::Claim) {
-                    m.insert(key.clone(), Slot::Pending);
+                if let Step::Claim(n) = step {
+                    m.insert(key.clone(), Slot::Pending(n));
                 }
                 step
             };
@@ -815,8 +833,9 @@ impl<T: Transport> Core<T> {
                     self.http.sleep(Duration::from_millis(50)).await;
                     YieldOnce(false).await;
                 }
+                Step::Fail(e) => return Err(e),
                 Step::Reuse(id) => {
-                    if !self.setup_dead(&id, true, None).await? {
+                    if !self.setup_dead(&id, true, None, Some(p)).await? {
                         event!(info, setup_job = %id, "using the setup job already looked up for these packages");
                         return Ok(id);
                     }
@@ -825,27 +844,42 @@ impl<T: Transport> Core<T> {
                         m.remove(&key);
                     }
                 }
-                Step::Claim => {
+                Step::Claim(n) => {
                     let mut pending = PendingSlot {
                         map: &self.setups,
                         key: key.clone(),
+                        n,
                         done: false,
                     };
-                    let id = self.resolve_setup(&body, &key).await?;
-                    self.lock_setups()
-                        .insert(key.clone(), Slot::Ready(id.clone()));
+                    let got = self.resolve_setup(p, &body, &key).await;
+                    let slot = match &got {
+                        Ok(id) => Slot::Ready(id.clone()),
+                        Err(e) => Slot::Failed(n, e.clone()),
+                    };
+                    {
+                        let mut m = self.lock_setups();
+                        if matches!(m.get(&key), Some(Slot::Pending(i)) if *i == n) {
+                            m.insert(key.clone(), slot);
+                        }
+                    }
                     pending.done = true;
-                    return Ok(id);
+                    return got;
                 }
-                Step::Alone => return self.resolve_setup(&body, &key).await,
+                Step::Alone => return self.resolve_setup(p, &body, &key).await,
             }
         }
     }
 
     /// Submit the setup job under `key`, then `{key}:2` and `{key}:3` while
-    /// the job each one names failed, was cancelled or is gone: its id, or
-    /// `setup_failed` naming the last one.
-    async fn resolve_setup(&self, body: &Map<String, Value>, key: &str) -> Result<String> {
+    /// the job each one names is no use ([`Core::setup_dead`]): it failed,
+    /// was cancelled or is gone, or it succeeded but the packages it stored
+    /// were deleted since. Its id, or `setup_failed` naming the last one.
+    async fn resolve_setup(
+        &self,
+        p: &Pkgs,
+        body: &Map<String, Value>,
+        key: &str,
+    ) -> Result<String> {
         let mut last = String::new();
         for n in 1..=SETUP_KEYS {
             let k = if n == 1 {
@@ -856,7 +890,10 @@ impl<T: Transport> Core<T> {
             let j = self
                 .post_job(body.clone(), String::new(), &k, String::new())
                 .await?;
-            if !self.setup_dead(&j.id, j.replayed, Some(&j)).await? {
+            if !self
+                .setup_dead(&j.id, j.replayed, Some(&j), Some(p))
+                .await?
+            {
                 event!(
                     info,
                     setup_job = %j.id,
@@ -865,31 +902,53 @@ impl<T: Transport> Core<T> {
                 );
                 return Ok(j.id);
             }
-            event!(warn, setup_job = %j.id, "the setup job for these packages failed or was cancelled; trying the next key");
+            event!(warn, setup_job = %j.id, "the setup job for these packages is no use (it failed, was cancelled, or its packages are gone); trying the next key");
             last = j.id;
         }
         let mut e = Error::new(
             0,
             SETUP_FAILED,
-            format!("the setup job that installs this GPU job's packages ({last}) failed or was cancelled, and so did the ones before it; its output says why"),
+            format!("the setup job that installs this GPU job's packages ({last}) failed, was cancelled, or succeeded but its packages were deleted since, and so did the ones before it; its output says why"),
         );
         e.details.insert("setup_job".into(), json!(last));
         Err(e)
     }
 
     /// Whether setup job `id` is no use to wait on: it failed, was
-    /// cancelled or is gone (404). A new job's own answer says; a replayed
-    /// or remembered one is read again. A read that still fails after its
-    /// retries is returned as it is.
-    async fn setup_dead(&self, id: &str, read: bool, answer: Option<&Job>) -> Result<bool> {
-        if let (false, Some(j)) = (read, answer) {
-            return Ok(j.done() && !j.succeeded());
+    /// cancelled or is gone (404), or, with `stored` (the packages it
+    /// installs, found missing before this lookup), it succeeded but they
+    /// are not stored (deleted since): a GPU job sent after it would find no
+    /// packages. A new job's own answer says; a replayed or remembered one
+    /// is read again. A read (of the job, or of the packages) that still
+    /// fails after its retries is returned as it is, never taken for dead.
+    async fn setup_dead(
+        &self,
+        id: &str,
+        read: bool,
+        answer: Option<&Job>,
+        stored: Option<&Pkgs>,
+    ) -> Result<bool> {
+        let job = match (read, answer) {
+            (false, Some(j)) => j.clone(),
+            _ => match self.get(id).await {
+                Ok(j) => j,
+                Err(e) if e.status == 404 => return Ok(true),
+                Err(e) => return Err(e),
+            },
+        };
+        if !job.succeeded() {
+            return Ok(job.done());
         }
-        match self.get(id).await {
-            Ok(j) => Ok(j.done() && !j.succeeded()),
-            Err(e) if e.status == 404 => Ok(true),
-            Err(e) => Err(e),
+        let Some(p) = stored else {
+            return Ok(false);
+        };
+        let names = p.ps.artifacts();
+        let wanted: Vec<(&str, Option<&str>)> = names.iter().map(|n| (n.as_str(), None)).collect();
+        let ready = self.artifacts_ready_with(&p.project, &wanted).await?;
+        if !ready {
+            event!(warn, setup_job = %id, "the setup job succeeded, but the packages it stored are gone");
         }
+        Ok(!ready)
     }
 
     /// The setup job a job stored under this key may wait on, for
@@ -923,7 +982,7 @@ impl<T: Transport> Core<T> {
                 event!(warn, setup_job = %j.id, "no setup job was stored for these packages; the one just made is left to run");
                 return Ok(None);
             }
-            if !self.setup_dead(&j.id, true, None).await? {
+            if !self.setup_dead(&j.id, true, None, None).await? {
                 return Ok(Some(j.id));
             }
         }
@@ -973,24 +1032,64 @@ impl<T: Transport> Core<T> {
                 }
                 continue;
             }
-            let path = format!("/artifacts/{}/get", enc(id));
-            let Some(url) = self
-                .request(Method::GET, &path, None)
-                .await
-                .ok()
-                .and_then(|v| v.get("url").and_then(Value::as_str).map(str::to_string))
-            else {
+            if !self.artifact_stored(id).await? {
                 return Ok(false);
-            };
-            // One byte is enough; 416 is an empty file, which exists.
-            let range = vec![header("Range", "bytes=0-0")];
-            match self.raw(Method::GET, &url, range, None).await {
-                Ok(_) => {}
-                Err(e) if e.status == 416 => {}
-                Err(_) => return Ok(false),
             }
         }
         Ok(true)
+    }
+
+    /// Whether artifact `id`'s file was written, by reading its first byte.
+    /// Only a clear answer is "no": a 404 for its URL, or a 404 (or S3's
+    /// `NoSuchKey`) from storage; 416 is an empty file, which is stored. A
+    /// failure that may pass (no answer, 429, a 5xx) is tried again like a
+    /// read, with a fresh URL, then returned, as is any other answer: taking
+    /// it for "not stored" would send a GPU job that waits on a setup job its
+    /// key's stored body does not name.
+    async fn artifact_stored(&self, id: &str) -> Result<bool> {
+        let path = format!("/artifacts/{}/get", enc(id));
+        let mut attempt = 0;
+        loop {
+            let v = match self.request(Method::GET, &path, None).await {
+                Ok(v) => v,
+                Err(e) if e.status == 404 => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            let Some(url) = v
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+            else {
+                return Err(Error::new(
+                    0,
+                    "decode",
+                    format!("artifact {id}: the server gave no URL for it"),
+                ));
+            };
+            // One byte is enough.
+            let range = vec![header("Range", "bytes=0-0")];
+            let e = match self.raw(Method::GET, url, range, None).await {
+                Ok(_) => return Ok(true),
+                Err(e) => e,
+            };
+            let code = e.details.get("storage_code").and_then(Value::as_str);
+            match e.status {
+                416 => return Ok(true),
+                404 => return Ok(false),
+                403 if code == Some("NoSuchKey") => return Ok(false),
+                _ => {}
+            }
+            let passing = e.status == 429
+                || (500..600).contains(&e.status)
+                || (e.status == 0 && e.code == "connection");
+            if !passing || attempt >= self.max_retries {
+                return Err(e);
+            }
+            let wait = retry_wait(self.retry_base, self.retry_max, attempt, None);
+            event!(warn, artifact = %id, status = e.status, attempt = attempt + 1, "retrying a stored-file check");
+            self.http.sleep(wait).await;
+            attempt += 1;
+        }
     }
 
     async fn post_job(
@@ -1016,8 +1115,8 @@ impl<T: Transport> Core<T> {
 
     /// Submit a body from [`Core::ready`] (a GPU job, or a CPU one with no
     /// setup job). `idempotency_key_reused` may mean an earlier call (or an
-    /// earlier try of a batch item) with this key stored this job waiting on
-    /// its setup job, which has finished since: see
+    /// earlier try of a batch item) with this key stored this job as the
+    /// packages stood then (waiting on its setup job, or not): see
     /// [`Core::resend_after_setup`]. (A fresh random key never answers it.)
     async fn post_gpu(&self, gpu: Ready, key: &str) -> Result<Job> {
         match self
@@ -1029,24 +1128,43 @@ impl<T: Transport> Core<T> {
         }
     }
 
-    /// A GPU submit answered `idempotency_key_reused`.
-    /// An earlier call with the key may have stored the job waiting on the
-    /// setup job (`after`), which has finished since, so this body (without
-    /// `after`) is not the stored one. The body that waits on the setup job
-    /// ([`Core::find_setup`]) is sent: the stored job, when it matches.
-    /// `reused` (the first error) is returned when there is no setup job, or
-    /// that body is refused as reused too; a request that fails on the way
-    /// returns its own error.
+    /// A GPU submit answered `idempotency_key_reused`: an earlier call with
+    /// the key may have stored this job as the packages stood then, so the
+    /// other form of its body is sent, which can only replay the stored job
+    /// or be refused as reused again (a key with a record makes no new job):
+    /// - Sent waiting on a setup job (`after`): the same body without it,
+    ///   for a job sent when the packages were stored.
+    /// - Sent without one (the packages are stored): the body that waits on
+    ///   the setup job an earlier call waited on ([`Core::find_setup`]),
+    ///   which has finished since. The API has no lookup by key, so finding
+    ///   it submits the setup job: if none was stored under its key, that
+    ///   makes one, left to run.
+    ///
+    /// `reused` (the first error) is returned when there is nothing to send,
+    /// or what is sent is refused as reused too; a request that fails on the
+    /// way returns its own error.
     async fn resend_after_setup(&self, gpu: &Ready, key: &str, reused: Error) -> Result<Job> {
         let Some(p) = gpu.pkgs.as_ref() else {
             return Err(reused);
         };
+        if !gpu.setup.is_empty() {
+            let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, None)?;
+            return match self.post_job(body, String::new(), key, String::new()).await {
+                Err(again) if again.idempotency_key_reused() => Err(reused),
+                other => {
+                    if other.is_ok() {
+                        event!(
+                            info,
+                            "the key names this job, stored when its packages were installed"
+                        );
+                    }
+                    other
+                }
+            };
+        }
         let Some(id) = self.find_setup(p).await? else {
             return Err(reused);
         };
-        if id == gpu.setup {
-            return Err(reused);
-        }
         let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, Some(&id))?;
         match self.post_job(body, id.clone(), key, String::new()).await {
             Err(again) if again.idempotency_key_reused() => Err(reused),
@@ -2151,6 +2269,9 @@ impl<T: Transport> Core<T> {
         args: &[&str],
         spec: &JobSpec,
     ) -> Result<Job> {
+        if let Some(k) = spec.key() {
+            check_job_key(k)?;
+        }
         let arch = crate::linux::check_linux_binary(data)?;
         if let Some(asked) = spec.field_value("arch").and_then(Value::as_str) {
             if asked != arch.name() {
@@ -2540,12 +2661,17 @@ fn storage_error(status: u16, body: &[u8]) -> Error {
             &text[start..end].chars().take(200).collect::<String>(),
         ))
     };
-    let message = match (tag("Code"), tag("Message")) {
+    let code = tag("Code");
+    let message = match (&code, tag("Message")) {
         (Some(c), Some(m)) => format!("{c}: {m}"),
-        (Some(c), None) => c,
+        (Some(c), None) => c.clone(),
         _ => format!("storage answered {status}"),
     };
-    Error::new(status, "storage", message)
+    let mut e = Error::new(status, "storage", message);
+    if let Some(c) = code {
+        e.details.insert("storage_code".into(), json!(c));
+    }
+    e
 }
 
 /// `s` with each word that could carry a signature (a URL, a query, a

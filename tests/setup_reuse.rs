@@ -190,6 +190,17 @@ fn a_dropped_or_failed_storage_read_is_tried_again() {
 }
 
 #[test]
+fn a_500_for_the_artifact_url_is_tried_again() {
+    let (f, first, again) = redeliver_with(|f| f.st().get_faults.push_back(500));
+    let again = again.unwrap();
+    assert_eq!(
+        (again.id.as_str(), again.replayed),
+        (first.id.as_str(), true)
+    );
+    assert!(f.setup_keys().is_empty());
+}
+
+#[test]
 fn a_package_read_that_keeps_failing_is_the_error() {
     let (f, _, again) = redeliver_with(|f| f.st().blob_faults.extend([(503, ""); 4]));
     let e = again.unwrap_err();
@@ -234,6 +245,39 @@ fn only_a_clear_answer_means_not_stored() {
 }
 
 // -- the resends after a reused key ----------------------------------------
+
+#[test]
+fn a_job_stored_waiting_on_a_setup_job_whose_packages_went_is_found() {
+    // Job A was stored waiting on setup job j1, which succeeded; then its
+    // packages were deleted. A redelivery passes j1 over for `:2`, so its
+    // body (after `:2`) and the body without `after` are both refused as
+    // reused; the body after j1 replays A.
+    for same_client in [true, false] {
+        let f = idem();
+        let a = f.client.submit(&gpu_spec().idempotency_key("K")).unwrap();
+        assert_eq!(a.setup_job, "j1");
+        let c = if same_client {
+            f.client.clone()
+        } else {
+            fresh(&f)
+        };
+        let again = c.submit(&gpu_spec().idempotency_key("K")).unwrap();
+        assert_eq!(
+            (again.id.as_str(), again.replayed),
+            (a.id.as_str(), true),
+            "{same_client}"
+        );
+        assert_eq!(again.setup_job, "j1");
+        let keys = f.setup_keys();
+        assert!(keys.last().unwrap().ends_with(":2"), "{keys:?}");
+        // The coordinator made A and the `:2` setup job, nothing else.
+        assert_eq!(gpu_posts(&f).len(), 1, "{same_client}");
+        // Another job under K is still refused.
+        let e = c.submit(&other_spec().idempotency_key("K")).unwrap_err();
+        assert!(e.idempotency_key_reused(), "{same_client}: {e:?}");
+        assert!(f.st().cancelled.is_empty());
+    }
+}
 
 #[test]
 fn a_job_stored_without_its_setup_job_is_found_after_its_packages_went() {
@@ -376,17 +420,28 @@ fn a_cpu_fallback_redelivery_replays_before_any_setup_lookup() {
     f.st().idem = true;
     f.st().gpu = true;
     install_names(&f, names);
-    f.st().stored.insert(
-        "k:cpu".into(),
-        (
-            b"{}".to_vec(),
-            201,
-            json!({"id": "old-cpu", "status": "succeeded", "image": "i"}),
-        ),
-    );
+    let old = json!({"id": "old-cpu", "status": "succeeded", "image": "i", "cpu": 2});
+    f.st()
+        .stored
+        .insert("k:cpu".into(), (b"{}".to_vec(), 201, old.clone()));
     let j = auto(&f).submit(&spec()).unwrap();
     assert_eq!((j.id.as_str(), j.replayed), ("old-cpu", true));
+    assert!(!j.fallback.is_empty());
     assert!(f.setup_keys().is_empty());
+    // With the packages not installed, a setup job is sent first (and left
+    // to run); the old CPU job waits on none.
+    let f = Fake::with(|b| b.gpu_enabled(true));
+    f.st().idem = true;
+    f.st().gpu = true;
+    f.st().status.insert("j1".into(), "running".into());
+    f.st()
+        .stored
+        .insert("k:cpu".into(), (b"{}".to_vec(), 201, old));
+    let j = auto(&f).submit(&spec()).unwrap();
+    assert_eq!((j.id.as_str(), j.replayed), ("old-cpu", true));
+    assert_eq!(j.setup_job, "");
+    assert!(!j.fallback.is_empty());
+    assert_eq!(f.setup_keys().len(), 1);
 }
 
 #[test]
@@ -512,4 +567,37 @@ fn keys_ending_in_cpu_are_refused_before_anything_is_sent() {
         .client
         .submit(&JobSpec::shell("echo").idempotency_key("a:CPU"))
         .is_ok());
+}
+
+// -- null in answers ----------------------------------------------------------
+
+#[test]
+fn a_split_jobs_logs_end_in_a_null_page() {
+    let f = Fake::new();
+    f.st().null_last_page = true;
+    f.st().logs.insert("j9".into(), "part 0\npart 1\n".into());
+    assert_eq!(f.client.output("j9").unwrap(), "part 0\npart 1\n");
+    let page = f.client.logs_page("j9", 1, 100).unwrap();
+    assert!(page.chunks.is_empty());
+    let all: Vec<_> = f.client.logs("j9", 0, 100).collect();
+    assert!(all.iter().all(|c| c.is_ok()), "{all:?}");
+}
+
+#[test]
+fn null_lists_and_fields_read_as_empty() {
+    let f = Fake::new();
+    f.st().list = Some(json!({"jobs": null}));
+    assert!(f.client.list(10).unwrap().is_empty());
+    f.st().list = Some(
+        json!({"jobs": [{"id": "j1", "status": "queued", "command": null,
+        "image": null, "class": null, "cpu": null, "parts": null, "emulated": null}]}),
+    );
+    let jobs = f.client.list(10).unwrap();
+    assert_eq!(jobs[0].id, "j1");
+    assert!(jobs[0].command.is_empty());
+    let page: pogoro::LogPage =
+        serde_json::from_str(r#"{"chunks":null,"next_seq":null,"status":null}"#).unwrap();
+    assert_eq!(page, pogoro::LogPage::default());
+    let chunk: pogoro::LogChunk = serde_json::from_str(r#"{"seq":null,"text":null}"#).unwrap();
+    assert_eq!((chunk.seq, chunk.text.as_str()), (0, ""));
 }

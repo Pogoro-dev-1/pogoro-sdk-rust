@@ -26,19 +26,20 @@ pub const FAILURE_EGRESS_GATEWAY_PREFIX: &str = "egress_gateway_unavailable:";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
+    #[serde(deserialize_with = "or_default")]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub image: String,
     /// Wire name `class`.
-    #[serde(default, rename = "class")]
+    #[serde(default, rename = "class", deserialize_with = "or_default")]
     pub job_class: String,
     #[serde(default)]
     pub image_digest: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub command: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub cpu: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub ram_mb: i64,
     #[serde(default)]
     pub arch: Option<String>,
@@ -46,21 +47,21 @@ pub struct Job {
     pub region: Option<String>,
     #[serde(default)]
     pub network: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub timeout_s: i64,
     #[serde(default)]
     pub priority: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub attempt: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub emulated: bool,
     #[serde(default)]
     pub exit_code: Option<i64>,
     #[serde(default)]
     pub failure_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub estimated_cost_micros: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub running_cost_micros: i64,
     #[serde(default)]
     pub created_at: Option<String>,
@@ -246,19 +247,20 @@ impl Invocation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub seq: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct LogPage {
-    #[serde(default)]
+    /// `null` (the last page of a split job's merged logs) reads as none.
+    #[serde(default, deserialize_with = "or_default")]
     pub chunks: Vec<LogChunk>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub next_seq: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub status: String,
 }
 

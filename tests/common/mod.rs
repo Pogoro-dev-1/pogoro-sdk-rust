@@ -105,6 +105,11 @@ pub struct St {
     /// Statuses GET /v1/artifacts/<id>/get answers, in order, before the
     /// usual one.
     pub get_faults: VecDeque<u16>,
+    /// Log pages past the first answer `"chunks": null`, as a split job's
+    /// merged logs end.
+    pub null_last_page: bool,
+    /// GET /v1/jobs (the list) answers with this.
+    pub list: Option<Value>,
 }
 
 /// Start the fake coordinator: its URL and its state.
@@ -375,6 +380,7 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                 },
             }
         }
+        "GET" if path == "/v1/jobs" && s.list.is_some() => (200, s.list.clone().unwrap(), vec![]),
         "GET" if path == "/v1/job-size" => {
             let mut v = json!({"max_cpu": 16, "min_ram_mb": 128, "max_ram_mb": 65536, "ram_step_mb": 64,
                 "max_parts": 8, "cpu_price_per_hour_micros": 20000, "ram_price_per_gb_hour_micros": 5000,
@@ -494,6 +500,8 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                 .unwrap_or_else(|| format!("out {id}\n"));
             let chunks = if after < 1 {
                 json!([{"seq": 1, "text": text}])
+            } else if s.null_last_page {
+                Value::Null
             } else {
                 json!([])
             };

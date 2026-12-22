@@ -69,8 +69,9 @@ const PART_URL_REFRESH: Duration = Duration::from_secs(10 * 60);
 /// progress until it is answered, so it cannot have an idle timeout.
 const UPLOAD_FLOOR_BYTES_PER_S: u64 = 64 << 10;
 const UPLOAD_MIN: Duration = Duration::from_secs(600);
-/// How long a call waits for another call's lookup of the same setup job
-/// before it sends its own (which the coordinator answers with the same job).
+/// The least a call waits for another call's lookup of the same setup job
+/// before it sends its own (which the coordinator answers with the same
+/// job); see [`Core::setup_wait`].
 const SETUP_WAIT: Duration = Duration::from_secs(120);
 /// The keys a setup job is tried under: its key, then `:2` and `:3` while
 /// the one before failed or was cancelled.
@@ -231,6 +232,8 @@ pub(crate) struct Core<T> {
     pub http: T,
     pub base_url: String,
     pub token: String,
+    /// The coordinator request timeout ([`crate::ClientBuilder::timeout`]).
+    pub api_timeout: Duration,
     pub max_retries: u32,
     pub retry_base: Duration,
     pub retry_max: Duration,
@@ -250,11 +253,23 @@ pub(crate) struct Core<T> {
 pub(crate) enum Slot {
     /// Being looked up by another call (lookup `n`): wait for it.
     Pending(u64),
-    /// Its id.
-    Ready(String),
+    /// Its id, and the setup jobs passed over on the way that succeeded but
+    /// whose packages were deleted ([`Ready::skipped`]).
+    Ready(String, Vec<String>),
     /// Lookup `n` failed with this error: the calls that waited on it get
     /// it; a later call looks up again.
     Failed(u64, Error),
+}
+
+/// What a setup job is to a GPU job that would wait on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupUse {
+    /// Queued, running, or succeeded with its packages stored.
+    Live,
+    /// Failed, cancelled or gone.
+    Dead,
+    /// Succeeded, but the packages it stored were deleted since.
+    Emptied,
 }
 
 /// Numbers [`Slot::Pending`] lookups, so a waiter takes only its own
@@ -268,6 +283,10 @@ pub(crate) struct Ready {
     /// The packages the body installs, when it has any: to find the setup
     /// job a job stored under this key waits on.
     pkgs: Option<Pkgs>,
+    /// Setup jobs for these packages passed over because they succeeded but
+    /// their packages were deleted since: a job stored under this key may
+    /// still wait on one of them (see [`Core::resend_after_setup`]).
+    skipped: Vec<String>,
 }
 
 /// A GPU job's package set, its project, and its body before the packages
@@ -775,15 +794,30 @@ impl<T: Transport> Core<T> {
                 body,
                 setup: String::new(),
                 pkgs: Some(p),
+                skipped: Vec::new(),
             });
         }
-        let setup = self.setup_for(&p).await?;
+        let (setup, skipped) = self.setup_for(&p).await?;
         let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, Some(&setup))?;
         Ok(Ready {
             body,
             setup,
             pkgs: Some(p),
+            skipped,
         })
+    }
+
+    /// How long a call waits on another call's setup lookup: longer than
+    /// the lookup can take with this client's settings (each of its keys a
+    /// submit and a read, each with every retry, timed out, and its
+    /// longest backoff), and at least [`SETUP_WAIT`].
+    fn setup_wait(&self) -> Duration {
+        let tries = self.max_retries.saturating_add(1);
+        let one = self
+            .api_timeout
+            .saturating_mul(tries)
+            .saturating_add(self.retry_max.saturating_mul(self.max_retries));
+        SETUP_WAIT.max(one.saturating_mul(2 * SETUP_KEYS))
     }
 
     fn lock_setups(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
@@ -796,29 +830,30 @@ impl<T: Transport> Core<T> {
     /// calls on this client share one request ([`Core::setups`]): those
     /// waiting on it get its id or its error. A remembered id is read again
     /// before it is used, and dropped when its job is no use (see
-    /// [`Core::setup_dead`]). A setup job is never cancelled.
-    async fn setup_for(&self, p: &Pkgs) -> Result<String> {
+    /// [`Core::setup_use`]). A setup job is never cancelled.
+    async fn setup_for(&self, p: &Pkgs) -> Result<(String, Vec<String>)> {
         enum Step {
             Claim(u64),
             Wait,
-            Reuse(String),
+            Reuse(String, Vec<String>),
             Fail(Error),
             Alone,
         }
         let (body, key) = setup_request(p)?;
         let since = Instant::now();
+        let patience = self.setup_wait();
         // The lookup this call waits on.
         let mut waiting: Option<u64> = None;
         loop {
             let step = {
                 let mut m = self.lock_setups();
                 let step = match m.get(&key) {
-                    Some(Slot::Pending(n)) if since.elapsed() < SETUP_WAIT => {
+                    Some(Slot::Pending(n)) if since.elapsed() < patience => {
                         waiting = Some(*n);
                         Step::Wait
                     }
                     Some(Slot::Pending(_)) => Step::Alone,
-                    Some(Slot::Ready(id)) => Step::Reuse(id.clone()),
+                    Some(Slot::Ready(id, skipped)) => Step::Reuse(id.clone(), skipped.clone()),
                     Some(Slot::Failed(n, e)) if waiting == Some(*n) => Step::Fail(e.clone()),
                     // None, or a failure from before this call.
                     _ => Step::Claim(LOOKUPS.fetch_add(1, Ordering::Relaxed)),
@@ -834,13 +869,13 @@ impl<T: Transport> Core<T> {
                     YieldOnce(false).await;
                 }
                 Step::Fail(e) => return Err(e),
-                Step::Reuse(id) => {
-                    if !self.setup_dead(&id, true, None, Some(p)).await? {
+                Step::Reuse(id, skipped) => {
+                    if self.setup_use(&id, true, None, Some(p)).await? == SetupUse::Live {
                         event!(info, setup_job = %id, "using the setup job already looked up for these packages");
-                        return Ok(id);
+                        return Ok((id, skipped));
                     }
                     let mut m = self.lock_setups();
-                    if matches!(m.get(&key), Some(Slot::Ready(i)) if *i == id) {
+                    if matches!(m.get(&key), Some(Slot::Ready(i, _)) if *i == id) {
                         m.remove(&key);
                     }
                 }
@@ -853,7 +888,7 @@ impl<T: Transport> Core<T> {
                     };
                     let got = self.resolve_setup(p, &body, &key).await;
                     let slot = match &got {
-                        Ok(id) => Slot::Ready(id.clone()),
+                        Ok((id, skipped)) => Slot::Ready(id.clone(), skipped.clone()),
                         Err(e) => Slot::Failed(n, e.clone()),
                     };
                     {
@@ -871,16 +906,18 @@ impl<T: Transport> Core<T> {
     }
 
     /// Submit the setup job under `key`, then `{key}:2` and `{key}:3` while
-    /// the job each one names is no use ([`Core::setup_dead`]): it failed,
+    /// the job each one names is no use ([`Core::setup_use`]): it failed,
     /// was cancelled or is gone, or it succeeded but the packages it stored
-    /// were deleted since. Its id, or `setup_failed` naming the last one.
+    /// were deleted since. Its id and those of the ones passed over that
+    /// succeeded, or `setup_failed` naming the last one.
     async fn resolve_setup(
         &self,
         p: &Pkgs,
         body: &Map<String, Value>,
         key: &str,
-    ) -> Result<String> {
+    ) -> Result<(String, Vec<String>)> {
         let mut last = String::new();
+        let mut skipped = Vec::new();
         for n in 1..=SETUP_KEYS {
             let k = if n == 1 {
                 key.to_string()
@@ -890,17 +927,18 @@ impl<T: Transport> Core<T> {
             let j = self
                 .post_job(body.clone(), String::new(), &k, String::new())
                 .await?;
-            if !self
-                .setup_dead(&j.id, j.replayed, Some(&j), Some(p))
-                .await?
-            {
+            let state = self.setup_use(&j.id, j.replayed, Some(&j), Some(p)).await?;
+            if state == SetupUse::Live {
                 event!(
                     info,
                     setup_job = %j.id,
                     replayed = j.replayed,
                     "the setup job that installs the GPU job's packages"
                 );
-                return Ok(j.id);
+                return Ok((j.id, skipped));
+            }
+            if state == SetupUse::Emptied {
+                skipped.push(j.id.clone());
             }
             event!(warn, setup_job = %j.id, "the setup job for these packages is no use (it failed, was cancelled, or its packages are gone); trying the next key");
             last = j.id;
@@ -914,41 +952,47 @@ impl<T: Transport> Core<T> {
         Err(e)
     }
 
-    /// Whether setup job `id` is no use to wait on: it failed, was
-    /// cancelled or is gone (404), or, with `stored` (the packages it
-    /// installs, found missing before this lookup), it succeeded but they
-    /// are not stored (deleted since): a GPU job sent after it would find no
-    /// packages. A new job's own answer says; a replayed or remembered one
-    /// is read again. A read (of the job, or of the packages) that still
-    /// fails after its retries is returned as it is, never taken for dead.
-    async fn setup_dead(
+    /// Whether setup job `id` is of use to wait on: not when it failed, was
+    /// cancelled or is gone (404), nor, with `stored` (the packages it
+    /// installs, found missing before this lookup), when it succeeded but
+    /// they are not stored (deleted since): a GPU job sent after it would
+    /// find no packages. A new job's own answer says; a replayed or
+    /// remembered one is read again. A read (of the job, or of the packages)
+    /// that still fails after its retries is returned as it is, never taken
+    /// for dead.
+    async fn setup_use(
         &self,
         id: &str,
         read: bool,
         answer: Option<&Job>,
         stored: Option<&Pkgs>,
-    ) -> Result<bool> {
+    ) -> Result<SetupUse> {
         let job = match (read, answer) {
             (false, Some(j)) => j.clone(),
             _ => match self.get(id).await {
                 Ok(j) => j,
-                Err(e) if e.status == 404 => return Ok(true),
+                Err(e) if e.status == 404 => return Ok(SetupUse::Dead),
                 Err(e) => return Err(e),
             },
         };
         if !job.succeeded() {
-            return Ok(job.done());
+            return Ok(if job.done() {
+                SetupUse::Dead
+            } else {
+                SetupUse::Live
+            });
         }
         let Some(p) = stored else {
-            return Ok(false);
+            return Ok(SetupUse::Live);
         };
         let names = p.ps.artifacts();
         let wanted: Vec<(&str, Option<&str>)> = names.iter().map(|n| (n.as_str(), None)).collect();
         let ready = self.artifacts_ready_with(&p.project, &wanted).await?;
-        if !ready {
-            event!(warn, setup_job = %id, "the setup job succeeded, but the packages it stored are gone");
+        if ready {
+            return Ok(SetupUse::Live);
         }
-        Ok(!ready)
+        event!(warn, setup_job = %id, "the setup job succeeded, but the packages it stored are gone");
+        Ok(SetupUse::Emptied)
     }
 
     /// The setup job a job stored under this key may wait on, for
@@ -961,7 +1005,7 @@ impl<T: Transport> Core<T> {
     /// job may still be stored, so it is not taken for "none".
     async fn find_setup(&self, p: &Pkgs) -> Result<Option<String>> {
         let (body, key) = setup_request(p)?;
-        if let Some(Slot::Ready(id)) = self.lock_setups().get(&key) {
+        if let Some(Slot::Ready(id, _)) = self.lock_setups().get(&key) {
             return Ok(Some(id.clone()));
         }
         for n in 1..=SETUP_KEYS {
@@ -982,7 +1026,7 @@ impl<T: Transport> Core<T> {
                 event!(warn, setup_job = %j.id, "no setup job was stored for these packages; the one just made is left to run");
                 return Ok(None);
             }
-            if !self.setup_dead(&j.id, true, None, None).await? {
+            if self.setup_use(&j.id, true, None, None).await? == SetupUse::Live {
                 return Ok(Some(j.id));
             }
         }
@@ -1053,6 +1097,14 @@ impl<T: Transport> Core<T> {
             let v = match self.request(Method::GET, &path, None).await {
                 Ok(v) => v,
                 Err(e) if e.status == 404 => return Ok(false),
+                // The request itself retries 429, 502, 503 and 504; a 500
+                // is tried again here, like a storage 5xx.
+                Err(e) if e.status == 500 && attempt < self.max_retries => {
+                    let wait = retry_wait(self.retry_base, self.retry_max, attempt, None);
+                    self.http.sleep(wait).await;
+                    attempt += 1;
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             let Some(url) = v
@@ -1124,7 +1176,7 @@ impl<T: Transport> Core<T> {
             .await
         {
             Err(e) if e.idempotency_key_reused() => self.resend_after_setup(&gpu, key, e).await,
-            other => other,
+            other => other.map(cpu_replay),
         }
     }
 
@@ -1148,19 +1200,24 @@ impl<T: Transport> Core<T> {
             return Err(reused);
         };
         if !gpu.setup.is_empty() {
-            let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, None)?;
-            return match self.post_job(body, String::new(), key, String::new()).await {
-                Err(again) if again.idempotency_key_reused() => Err(reused),
-                other => {
-                    if other.is_ok() {
-                        event!(
-                            info,
-                            "the key names this job, stored when its packages were installed"
-                        );
+            // Without `after`, then after each setup job passed over because
+            // its packages were deleted (a job stored while it was live).
+            let mut tries = vec![String::new()];
+            tries.extend(gpu.skipped.iter().cloned());
+            for setup in tries {
+                let after = Some(setup.as_str()).filter(|s| !s.is_empty());
+                let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, after)?;
+                match self.post_job(body, setup.clone(), key, String::new()).await {
+                    Err(again) if again.idempotency_key_reused() => continue,
+                    other => {
+                        if other.is_ok() {
+                            event!(info, setup_job = %setup, "the key names this job, as an earlier call stored it");
+                        }
+                        return other;
                     }
-                    other
                 }
-            };
+            }
+            return Err(reused);
         }
         let Some(id) = self.find_setup(p).await? else {
             return Err(reused);
@@ -1197,7 +1254,7 @@ impl<T: Transport> Core<T> {
             .await
         {
             Err(e) if gpu_refused(&e) || e.idempotency_key_reused() => e,
-            other => return other,
+            other => return other.map(cpu_replay),
         };
         let reused = e.idempotency_key_reused();
         let cpu = match cpu_body() {
@@ -1411,7 +1468,13 @@ impl<T: Transport> Core<T> {
         let v = self
             .request(Method::GET, &format!("/jobs?limit={limit}"), None)
             .await?;
-        decode(v.get("jobs").cloned().unwrap_or(Value::Array(vec![])))
+        // `"jobs": null` is an empty list.
+        decode(
+            v.get("jobs")
+                .filter(|j| !j.is_null())
+                .cloned()
+                .unwrap_or(Value::Array(vec![])),
+        )
     }
 
     pub async fn wait_with<F: FnMut(&Job) + ?Sized>(
@@ -2443,6 +2506,24 @@ fn submit_body(spec: &JobSpec) -> Result<Map<String, Value>> {
     Ok(body)
 }
 
+/// A GPU submit answered with a replay of a CPU job: the coordinator gives a
+/// key it has no record of the job stored under `<key>:cpu`, where 0.4.1 and
+/// earlier kept the CPU fallback. That job waits on no setup job. A CPU job
+/// is one the answer gives CPUs (or a class that is not a GPU's) for.
+fn cpu_replay(mut job: Job) -> Job {
+    let gpu = GPU_CLASSES.contains(&job.job_class.as_str());
+    let cpu = !gpu && (job.cpu > 0 || !job.job_class.is_empty());
+    if job.replayed && cpu {
+        job.setup_job.clear();
+        if job.fallback.is_empty() {
+            job.fallback =
+                "this idempotency key names the CPU fallback of this job, from an earlier submit"
+                    .into();
+        }
+    }
+    job
+}
+
 fn is_gpu(body: &Map<String, Value>) -> bool {
     body.get("class")
         .and_then(Value::as_str)
@@ -2481,6 +2562,7 @@ impl Ready {
             body,
             setup: String::new(),
             pkgs: None,
+            skipped: Vec::new(),
         }
     }
 }

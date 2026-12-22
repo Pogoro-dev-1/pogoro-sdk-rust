@@ -440,6 +440,7 @@ impl ClientBuilder {
             http,
             base_url,
             token,
+            api_timeout: self.timeout,
             max_retries: self.max_retries,
             retry_base: self.retry_base,
             retry_max: self.retry_max,

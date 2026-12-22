@@ -11,7 +11,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{err, Fake, Step};
+use common::{err, Fake};
 use pogoro::{Gpu, JobSpec, RunManyOptions};
 use serde_json::{json, Map, Value};
 
@@ -513,6 +513,3 @@ fn keys_ending_in_cpu_are_refused_before_anything_is_sent() {
         .submit(&JobSpec::shell("echo").idempotency_key("a:CPU"))
         .is_ok());
 }
-
-#[allow(dead_code)]
-fn _unused(_: Step) {}

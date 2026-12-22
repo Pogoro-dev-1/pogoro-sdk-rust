@@ -303,6 +303,7 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
         "DELETE" if path.starts_with("/v1/keys/") => (200, json!({}), vec![]),
         "POST" if path.ends_with("/cancel") => {
             s.cancelled.push(seg(3));
+            s.status.insert(seg(3), "cancelled".into());
             (202, json!({}), vec![])
         }
         "POST" if path == "/v1/jobs" => {

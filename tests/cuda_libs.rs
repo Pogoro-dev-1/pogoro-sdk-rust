@@ -97,6 +97,38 @@ fn gpu_setup_is_pinned_to_the_python_sdk() {
     assert_eq!(Value::Object(gpu), ex["gpu_job"], "{msg}");
 }
 
+/// The setup key of the shared example, as every SDK derives it: the
+/// SHA-256 of the setup body in canonical JSON (keys sorted, no whitespace,
+/// UTF-8).
+const EXAMPLE_SETUP_KEY: &str =
+    "pgr-setup:3105a0b2f810ab6cbfbd7c91f3288348b53c23ed23f3c45a1a24bac4a7a7eb9f";
+
+#[test]
+fn the_setup_key_matches_the_other_sdks() {
+    use sha2::Digest;
+    let ex = &shared("gpu_setup.json")["example"];
+    // serde_json's maps are sorted and its compact form has no whitespace.
+    let bytes = serde_json::to_vec(&ex["setup_job"]).unwrap();
+    let hex: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(format!("pgr-setup:{hex}"), EXAMPLE_SETUP_KEY);
+    // And the client sends exactly that key for the example's job.
+    let f = Fake::new();
+    let sources: BTreeMap<String, String> = serde_json::from_value(ex["sources"].clone()).unwrap();
+    let mut spec = JobSpec::shell("python video.py")
+        .runtime("pytorch")
+        .gpu(Gpu::Small)
+        .packages(strings(&ex["packages"]));
+    for (name, text) in &sources {
+        spec = spec.source(name, text);
+    }
+    f.client.submit(&spec).unwrap();
+    assert_eq!(f.setup_keys(), [EXAMPLE_SETUP_KEY]);
+    assert_eq!(f.posts()[0], ex["setup_job"]);
+}
+
 #[test]
 fn entries_are_well_formed() {
     let raw = shared("cuda_libs.json");

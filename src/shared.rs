@@ -172,7 +172,7 @@ struct Call<'a> {
     key: Option<&'a str>,
     /// The end of the wait this request is part of.
     deadline: Option<Instant>,
-    /// Safe to repeat (a cancel): retried like a read.
+    /// Safe to repeat (a cancel): retried like a keyed submit.
     idempotent: bool,
 }
 
@@ -360,7 +360,7 @@ impl<T: Transport> Core<T> {
         let url = format!("{}/v1{}", self.base_url, path_and_query);
         let key = call.key;
         let safe = method == Method::GET || key.is_some() || call.idempotent;
-        let statuses = if key.is_some() {
+        let statuses = if key.is_some() || call.idempotent {
             KEYED_RETRY_STATUSES
         } else {
             RETRY_STATUSES
@@ -1461,8 +1461,11 @@ impl<T: Transport> Core<T> {
                             e.details.insert("cost_micros".into(), json!(st.spent));
                             e.details.insert("limit_micros".into(), json!(l));
                             st.stop = Some(e);
-                            st.cancel_live = true;
                         }
+                        // Past the cost limit the running jobs are cancelled
+                        // even when an earlier error stopped the batch (that
+                        // error stays the one returned).
+                        st.cancel_live = true;
                     }
                     st.results[i] = Some(Ok(r));
                 }

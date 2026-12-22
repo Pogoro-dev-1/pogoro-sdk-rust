@@ -1157,3 +1157,75 @@ fn run_many_never_cancels_a_replayed_job() {
         f.st().cancelled
     );
 }
+
+#[test]
+fn the_cost_limit_cancels_running_jobs_after_an_error_stopped_the_batch() {
+    // One item is refused (400) and stops the batch; then another finishes
+    // over the cost limit while a third still runs: the third is cancelled,
+    // and the first error is the one returned.
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.refuse = Some(Box::new(|b| {
+            (b["command"][2] == "echo bad").then(|| {
+                (
+                    400,
+                    json!({"code": "invalid_request", "message": "bad env name"}),
+                )
+            })
+        }));
+        for id in ["j1", "j2", "j3"] {
+            s.status.insert(id.into(), "running".into());
+        }
+    }
+    let id_of = |s: &common::St, cmd: &str| {
+        s.posts
+            .iter()
+            .position(|b| b["command"][2] == cmd)
+            .map(|i| format!("j{}", i + 1))
+    };
+    let st = f.st.clone();
+    let c = pogoro::Client::builder(&f.url, "k")
+        .gpu_enabled(false)
+        .sleep(move |_| {
+            // Once all three were sent (the bad one refused), slow-1 ends,
+            // over the limit.
+            let mut s = st.lock().unwrap();
+            if s.posts.len() == 3 {
+                if let Some(id) = id_of(&s, "echo slow-1") {
+                    s.status.insert(id.clone(), "succeeded".into());
+                    s.costs.insert(id, 10);
+                }
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(5));
+        })
+        .build()
+        .unwrap();
+    let t = Instant::now();
+    let e = c
+        .run_many(
+            &[
+                JobSpec::shell("echo slow-1"),
+                JobSpec::shell("echo slow-2"),
+                JobSpec::shell("echo bad"),
+            ],
+            RunManyOptions {
+                parallel: 3,
+                max_cost_usd: Some(0.0),
+                timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(e.code, "invalid_request", "{e}");
+    // Cancelled by the cost limit, not by its own 5 s timeout.
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    let s = f.st();
+    let slow2 = id_of(&s, "echo slow-2").unwrap();
+    assert!(
+        s.cancelled.contains(&slow2),
+        "{slow2} not in {:?}",
+        s.cancelled
+    );
+}

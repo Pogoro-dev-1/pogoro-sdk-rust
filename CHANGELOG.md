@@ -9,8 +9,8 @@
   still gets that job when it is delivered again on 0.4.2: the coordinator
   answers a key it has no record of with the job stored under `<key>:cpu`,
   so the redelivery replays the old CPU job and no second one starts. When
-  the answer names a class that is not a GPU's, the job returned has
-  `fallback` set and no `setup_job`. (A GPU job with packages still sends
+  the answer shows a CPU job (a class not starting with `gpu.`, or no class
+  and a CPU count), the job returned has `fallback` set and no `setup_job`. (A GPU job with packages still sends
   its setup job first, which is left to run.)
 - **The SDK never cancels setup jobs.** A setup job's key comes from its
   package set (`pgr-setup:<sha256>`), so all calls with the same packages

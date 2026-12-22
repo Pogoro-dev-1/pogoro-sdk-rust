@@ -444,8 +444,8 @@ fn a_cpu_fallback_redelivery_replays_before_any_setup_lookup() {
     assert_eq!(j.setup_job, "");
     assert!(!j.fallback.is_empty());
     assert_eq!(f.setup_keys().len(), 1);
-    // With no class, CPUs alone do not tell (a GPU job has them too): the
-    // job is left as the GPU submit gave it.
+    // With no class (a job sized by CPUs and RAM), its CPUs tell; with
+    // neither, the job is left as the GPU submit gave it.
     let f = Fake::with(|b| b.gpu_enabled(true));
     f.st().idem = true;
     f.st().gpu = true;
@@ -454,6 +454,17 @@ fn a_cpu_fallback_redelivery_replays_before_any_setup_lookup() {
     f.st()
         .stored
         .insert("k:cpu".into(), (b"{}".to_vec(), 201, bare));
+    let j = auto(&f).submit(&spec()).unwrap();
+    assert_eq!((j.id.as_str(), j.replayed), ("old-cpu", true));
+    assert!(!j.fallback.is_empty());
+    let f = Fake::with(|b| b.gpu_enabled(true));
+    f.st().idem = true;
+    f.st().gpu = true;
+    install_names(&f, names_for(&spec(), true));
+    let unknown = json!({"id": "old-cpu", "status": "succeeded", "image": "i"});
+    f.st()
+        .stored
+        .insert("k:cpu".into(), (b"{}".to_vec(), 201, unknown));
     let j = auto(&f).submit(&spec()).unwrap();
     assert_eq!((j.id.as_str(), j.replayed), ("old-cpu", true));
     assert_eq!(j.fallback, "");

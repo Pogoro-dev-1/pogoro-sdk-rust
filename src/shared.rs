@@ -2512,12 +2512,17 @@ fn submit_body(spec: &JobSpec) -> Result<Map<String, Value>> {
 
 /// A GPU submit answered with a replay of a CPU job: the coordinator gives a
 /// key it has no record of the job stored under `<key>:cpu`, where 0.4.1 and
-/// earlier kept the CPU fallback. That job waits on no setup job. Only a
-/// class that names it tells: one not starting with `gpu.` (the server's
-/// classes can grow). A GPU job has CPUs too, so an answer with no class is
-/// left as it is.
+/// earlier kept the CPU fallback. That job waits on no setup job. A GPU job
+/// always has a class starting with `gpu.` (the server's classes can grow,
+/// so not a fixed list); the API's `class` is required, so an empty one is a
+/// job sized by CPUs and RAM, which the answer's CPUs then show. An answer
+/// with neither is left as it is.
 fn cpu_replay(mut job: Job) -> Job {
-    let cpu = !job.job_class.is_empty() && !job.job_class.starts_with("gpu.");
+    let cpu = if job.job_class.is_empty() {
+        job.cpu > 0
+    } else {
+        !job.job_class.starts_with("gpu.")
+    };
     if job.replayed && cpu {
         job.setup_job.clear();
         if job.fallback.is_empty() {

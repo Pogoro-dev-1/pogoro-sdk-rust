@@ -64,7 +64,7 @@ lists and relay tickets.
 **GPU packages:**
 
 - A GPU job's packages are installed by a setup job and saved as two
-  artifacts in the job's project (`pgr-pkgs-<hash>-part0` and `-part1`, the
+  artifacts in the job's project (`pgr-pkgs-<hash>-0` and `-1`, the
   hash covering the image, architecture, packages and index URLs). Later GPU
   jobs with the same packages reuse those artifacts by name.
 - Anyone who can write artifacts in that project, whether a person or an API

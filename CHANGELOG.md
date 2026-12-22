@@ -20,7 +20,10 @@
   `insecure_url`. These URLs still never get the API key, and a redirect from
   one is refused (`redirect_refused`).
 - A storage error keeps only the S3 `<Code>` and `<Message>`. An S3 error
-  body can also name the access key and the string that was signed.
+  body can also name the access key and the string that was signed. Words
+  in them that could be a URL or a signed parameter are taken out, and any
+  other body (plain text, HTML) is dropped, keeping only the status: such a
+  body can echo the signed URL.
 - `#![forbid(unsafe_code)]`.
 - New `SECURITY.md`, which covers reporting, scope and the trust model.
   The README now says plainly what relayed transfer protects against. It
@@ -67,16 +70,23 @@
     - no submitted job waits on it;
     - no other call holds it.
 
-    So `run_many` keeps it while it waits out a concurrency limit.
+    So `run_many` keeps it while it waits out a concurrency limit. That
+    wait now ends with the item's `timeout`.
   - A replayed setup job that failed, was cancelled or is gone is not
     waited on. A new one is sent with `<key>:setup:2`, then `:3`, and so on.
   - Only a refusal (4xx) cancels the setup job. A lost answer (a connection
     error, a 5xx, an unreadable answer) does not, since the GPU job may
-    exist. A replay that answers the setup submit's own lost first try
-    counts as made by this client.
-  - One edge remains. A retry with your own key after the setup job has
-    finished can answer `idempotency_key_reused`: the packages are ready by
-    then, so the body no longer names the setup job.
+    exist; nor does a refusal (a 429, say) after a lost answer. Such an
+    error has `details.answer_lost` set. A replay that answers the setup
+    submit's own lost first try counts as made by this client.
+  - A retry with your own key after the setup job has finished sends a body
+    without `after`. When that answers `idempotency_key_reused`, the setup
+    job's key is replayed and the body that waits on it sent, which replays
+    the stored job. If no setup job was stored under the key, the one the
+    lookup made is cancelled and the error returned. A setup job lost in a
+    connection error during that lookup cannot be cancelled.
+  - User keys that end in `:setup` or `:setup:<n>` are refused
+    (`invalid_request`), so they can't name another job's setup job.
 - **The CPU fallback** is sent with the submit's own key. A refused submit
   stores nothing, so the key is free.
   - A GPU submit that answers `idempotency_key_reused` now tries the CPU
@@ -87,7 +97,8 @@
     not be moved at all.
   - They now go through their own HTTP client. Downloads have an idle
     timeout, `ClientBuilder::transfer_timeout` (default 60 s), and no total
-    limit. An upload, which shows no progress until it is answered, may take
+    limit (on the blocking client too, where a request's own timeout would
+    have bounded the whole download). An upload, which shows no progress until it is answered, may take
     that long plus one second per 64 KiB, and at least 600 s.
   - Bodies are no longer copied for each try or each part.
 - **`AsyncClient`** now reads and hashes files (`submit_files`, relayed
@@ -112,7 +123,10 @@
   - It keeps the file only if the size and SHA-256 match.
   - It refuses an artifact with neither recorded.
 
-  Nothing is left behind on failure.
+  Nothing is left behind on failure, nor when an async call is dropped. The
+  temporary file is made before the download, so a path that can't be
+  written fails at once. Local file errors have code `io`; a body that ends
+  before its `Content-Length` is a `connection` error.
 - `ClientBuilder::transfer_timeout`, `ClientBuilder::relay_timeout` and
   `ClientBuilder::print_estimates(false)`, which stops auto estimates from
   being printed to stderr.
@@ -130,6 +144,8 @@
   longer uses it.
 - The README now documents that `InvokeOptions::timeout` (600 s) is the
   whole wait and does not follow the job's `timeout_s`.
+- The blocking client's `timeout` now bounds a whole coordinator request,
+  body included, as the async client's does. It used to bound each wait.
 
 ### Deferred to 0.5
 

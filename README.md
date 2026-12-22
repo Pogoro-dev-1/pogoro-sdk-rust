@@ -262,8 +262,8 @@ every library. With `.auto()`, code using a library that only runs with CUDA
 gets a GPU class.
 
 **Setup jobs.** A GPU job's packages are installed by a setup job, a CPU job
-that runs first and saves them as two artifacts named `pgr-pkgs-<hash>-part0`
-and `-part1` in the job's project (the hash covers the image, architecture,
+that runs first and saves them as two artifacts named `pgr-pkgs-<hash>-0`
+and `-1` in the job's project (the hash covers the image, architecture,
 packages and index URLs); the GPU job waits for it (`after`) and unpacks them.
 The next GPU job with the same packages reuses those artifacts, with no setup
 job.
@@ -276,15 +276,20 @@ job.
   no submitted job waits on it, and no other call is still using it. A GPU
   submit that was refused (a 4xx) cancels a setup job no one else needs; one
   whose answer was lost (a connection error, a 5xx, an unreadable answer)
-  does not, since the GPU job may exist. `run_many` keeps it while it waits
-  out a key's limit of jobs at once.
+  does not, since the GPU job may exist. Nor does a refusal after such a lost
+  answer: its error has `details.answer_lost` set. `run_many` keeps it while
+  it waits out a key's limit of jobs at once.
 - A replayed setup job that failed, was cancelled or is gone is not waited
   on: a new one is sent with the key plus `:setup:2` (then `:3`, ...).
-- One edge remains: retrying a GPU submit with your own key after its setup
-  job has finished can fail with `idempotency_key_reused`. The packages are
-  ready by then, so the job's body no longer names the setup job (`after`)
-  and differs from the one the key first sent. Use a new key, or keep the
-  first answer.
+- A retry with your own key after the setup job has finished sends a body
+  that no longer names the setup job (`after`), since the packages are
+  ready. When that answers `idempotency_key_reused`, the client replays the
+  setup job's key to find the setup job the first try waited on, and sends
+  the body that waits on it, which replays the stored job. If no setup job
+  was stored under the key (it named another job), the lookup has just made
+  one: it is cancelled, and the error returned.
+- Your own key may not end in `:setup` or `:setup:<n>`; such a submit fails
+  with code `invalid_request` before anything is sent.
 - **Trust:** the artifacts are reused by name. Anyone who can write artifacts
   in that project (any API key of the account with the `artifacts` scope)
   could put other files under those names, and the next GPU job would unpack
@@ -587,7 +592,9 @@ println!("{}", job.replayed);   // true when this key had already made this job
   `:setup`, hashed down when that would pass 128 characters.
 - In `run_many`, give each spec its own key (the same key on two specs is
   refused); a spec without one gets a random key, kept while it waits out a
-  key limit.
+  key's limit of jobs at once. That wait ends with the item's `timeout`.
+- A submit that fails after a try whose answer was lost (so the job may
+  exist) has `details.answer_lost` set to `true`.
 - `c.submit_body(body, Some(key))` sends a body from `plan` or `build` the
   same way.
 - A coordinator that does not support keys ignores them; there a retried
@@ -681,7 +688,10 @@ can pass it by one read's worth before it is cancelled; the error code is
 
 Every failure is a `pogoro::Error` with `status` (0 for client-side),
 `code`, `message` and `details`. `key_limit()` is set for a key at its limit;
-`idempotency_key_reused()` is true for a key that named another job; code
+`idempotency_key_reused()` is true for a key that named another job;
+`details.answer_lost` is true when a submit failed after a try whose answer
+was lost, so the job may exist; code `io` is a local file error of
+`download_artifact_to`; code
 `gpu_required` names (in `details.libraries`) the libraries that need a GPU.
 `build_linux` fails with `build_tool_missing` (what to install) or
 `build_failed`; `invoke_json` with `decode` when the output is not the JSON
@@ -695,8 +705,11 @@ memory) and `default_project_id`. `download_artifact_to` checks the file
 against the artifact's record: it stops once the file passes the recorded
 size, keeps it only if the size and SHA-256 match (code `digest_mismatch`
 otherwise), and refuses an artifact with neither recorded (`unverifiable`).
-It writes a new temporary file next to `path` and renames it over `path`, so
-a link at `path` is replaced, never followed, and a failure leaves nothing. Artifact bytes go to and from presigned
+It writes a new temporary file next to `path`, made before the download
+starts (a path that cannot be written fails at once, code `io`), and renames
+it over `path`, so a link at `path` is replaced, never followed. A failure,
+or a dropped async call, leaves nothing. A body that ends before its
+`Content-Length` is a `connection` error, never short data. Artifact bytes go to and from presigned
 storage URLs, which never receive your key and must be `https://` (plain
 http only to this machine, or with `allow_insecure`); a redirect from one
 fails with code `redirect_refused`. A download has no total time limit: it

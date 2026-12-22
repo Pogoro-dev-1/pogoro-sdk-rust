@@ -19,6 +19,9 @@ pub enum Step {
     Answer(u16, Value, Vec<(&'static str, &'static str)>),
     /// Close the connection without an answer.
     Drop,
+    /// Make the job (and, with `idem`, store it under its key), then close
+    /// the connection without an answer: an answer lost on the way back.
+    Lost,
 }
 
 /// An error answer.
@@ -84,6 +87,12 @@ pub struct St {
     pub record_size: Option<u64>,
     /// Job id to an error status every GET /v1/jobs/<id> answers.
     pub job_errors: HashMap<String, u16>,
+    /// Keep idempotency keys as the coordinator does: a stored key with the
+    /// same body is replayed (`Idempotent-Replayed: true`), with another body
+    /// is 422 `idempotency_key_reused`. Only made jobs are stored.
+    pub idem: bool,
+    /// Key to the body, status and answer stored for it.
+    pub stored: HashMap<String, (Value, u16, Value)>,
 }
 
 /// Start the fake coordinator: its URL and its state.
@@ -285,24 +294,51 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
             (202, json!({}), vec![])
         }
         "POST" if path == "/v1/jobs" => {
+            let key = s.seen.last().and_then(|x| x.key.clone());
+            let stored = match (&key, s.idem) {
+                (Some(k), true) => s.stored.get(k).cloned(),
+                _ => None,
+            };
             match s.script.pop_front() {
                 Some(Step::Drop) => return, // the connection closes unanswered
+                Some(Step::Lost) => {
+                    s.posts.push(body.clone());
+                    let out = json!({"id": format!("j{}", s.posts.len()), "status": "queued",
+                                     "image": body["image"]});
+                    if let (Some(k), true) = (key, s.idem) {
+                        s.stored.insert(k, (body.clone(), 201, out));
+                    }
+                    return;
+                }
                 Some(Step::Answer(code, out, h)) => {
                     s.posts.push(body.clone());
                     (code, out, h)
                 }
-                None => {
-                    s.posts.push(body.clone());
-                    match s.refuse.as_ref().and_then(|f| f(&body)) {
-                        Some((code, e)) => (code, json!({ "error": e }), vec![]),
-                        None => (
-                            201,
-                            json!({"id": format!("j{}", s.posts.len()), "status": "queued",
-                                   "image": body["image"]}),
-                            vec![],
-                        ),
+                None => match stored {
+                    Some((b, code, out)) if b == body => {
+                        (code, out, vec![("Idempotent-Replayed", "true")])
                     }
-                }
+                    Some(_) => (
+                        422,
+                        json!({"error": {"code": "idempotency_key_reused",
+                                         "message": "this key was used with another body"}}),
+                        vec![],
+                    ),
+                    None => {
+                        s.posts.push(body.clone());
+                        match s.refuse.as_ref().and_then(|f| f(&body)) {
+                            Some((code, e)) => (code, json!({ "error": e }), vec![]),
+                            None => {
+                                let out = json!({"id": format!("j{}", s.posts.len()),
+                                                 "status": "queued", "image": body["image"]});
+                                if let (Some(k), true) = (key, s.idem) {
+                                    s.stored.insert(k, (body.clone(), 201, out.clone()));
+                                }
+                                (201, out, vec![])
+                            }
+                        }
+                    }
+                },
             }
         }
         "GET" if path == "/v1/job-size" => {

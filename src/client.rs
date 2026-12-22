@@ -516,6 +516,26 @@ pub fn check_idempotency_key(key: &str) -> Result<&str> {
     }
 }
 
+/// A job submit's own key: [`check_idempotency_key`], and not ending in
+/// `:setup` or `:setup:<n>`, the keys of setup jobs (see
+/// [`setup_idempotency_key`]), so a key of yours never names another job's
+/// setup job.
+pub(crate) fn check_job_key(key: &str) -> Result<&str> {
+    let key = check_idempotency_key(key)?;
+    let reserved = key.ends_with(":setup")
+        || key
+            .rsplit_once(":setup:")
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if reserved {
+        return Err(Error::new(
+            0,
+            "invalid_request",
+            "idempotency_key may not end in :setup or :setup:<n>: the SDK sends a GPU job's setup job with those",
+        ));
+    }
+    Ok(key)
+}
+
 /// The key `{key}{suffix}`, or, when that is over 128 characters, the
 /// SHA-256 (hex) of `key` with the suffix: the same each time for the same
 /// `key`, and a valid key whenever `key` is.

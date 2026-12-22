@@ -21,7 +21,8 @@ use crate::error::{Error, Result};
 use crate::models::{Artifact, Invocation, Job, LogChunk, LogPage};
 use crate::runtimes::JobSpec;
 use crate::shared::{
-    take_page, transport_error, BoxFuture, Core, Kind, Request, Response, Tally, Transport, Written,
+    take_page, transport_error, BoxFuture, Core, Fail, Kind, Request, Response, Tally, Transport,
+    Written,
 };
 
 /// Run a future to its end on this thread. With the blocking transport every
@@ -46,25 +47,32 @@ pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
 
 /// reqwest's blocking clients: each send finishes before it returns.
 pub(crate) struct BlockingHttp {
-    /// The coordinator: a total timeout, no redirects.
+    /// The coordinator: no redirects.
     http: reqwest::blocking::Client,
-    /// Presigned storage: timeouts per request.
+    /// The timeout of one coordinator request, answer and body together.
+    api_timeout: Duration,
+    /// Presigned storage: an idle timeout, no redirects.
     transfer: reqwest::blocking::Client,
-    transfer_timeout: Duration,
     sleep: Sleeper,
 }
 
 impl BlockingHttp {
-    /// The request on the client its kind goes through. A download's
-    /// timeout bounds the wait for the answer and then each read of the body
-    /// (reqwest's blocking reads), so it is an idle timeout, not a total one.
+    /// The request on the client its kind goes through. In reqwest's
+    /// blocking client a request's own timeout bounds the whole exchange,
+    /// body included, while the client's bounds each wait (for the answer,
+    /// then for each read of the body).
     fn build(&self, req: Request) -> reqwest::blocking::RequestBuilder {
         let mut b = match req.kind {
-            Kind::Api => self.http.request(req.method, &req.url),
-            Kind::Download => self
-                .transfer
+            Kind::Api => self
+                .http
                 .request(req.method, &req.url)
-                .timeout(self.transfer_timeout),
+                .timeout(self.api_timeout),
+            // The transfer client's own timeout bounds each wait (for the
+            // answer, then for each read of the body): an idle timeout. A
+            // per-request timeout would bound the whole download.
+            Kind::Download => self.transfer.request(req.method, &req.url),
+            // An upload's whole send is bounded, by a time that grows with
+            // its size.
             Kind::Upload(d) => self.transfer.request(req.method, &req.url).timeout(d),
         };
         for (k, v) in req.headers {
@@ -107,19 +115,19 @@ impl Transport for BlockingHttp {
         Box::pin(std::future::ready(result))
     }
 
-    fn download_to<'a>(
-        &'a self,
+    fn download_to(
+        &self,
         req: Request,
-        path: &'a Path,
+        file: std::fs::File,
         limit: Option<u64>,
-    ) -> BoxFuture<'a, std::result::Result<(Response, Written), String>> {
+    ) -> BoxFuture<'_, std::result::Result<(Response, Written), Fail>> {
         use std::io::{Read, Write};
         let hide = req.hide_url();
         let result = (|| {
             let mut resp = self
                 .build(req)
                 .send()
-                .map_err(|e| transport_error(e, hide))?;
+                .map_err(|e| Fail::Net(transport_error(e, hide)))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
             if !(200..300).contains(&status) {
@@ -134,27 +142,23 @@ impl Transport for BlockingHttp {
                     Tally::new(None).done(),
                 ));
             }
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
             let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
             let mut tally = Tally::new(limit);
             let mut buf = vec![0u8; 256 << 10];
             loop {
-                let n = resp.read(&mut buf).map_err(|e| read_error(e, hide))?;
+                let n = resp
+                    .read(&mut buf)
+                    .map_err(|e| Fail::Net(read_error(e, hide)))?;
                 if n == 0 {
                     break;
                 }
                 tally.take(&buf[..n])?;
-                w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                w.write_all(&buf[..n]).map_err(Fail::Disk)?;
             }
-            w.flush().map_err(|e| e.to_string())?;
             w.into_inner()
-                .map_err(|e| e.to_string())?
+                .map_err(|e| Fail::Disk(e.into_error()))?
                 .sync_all()
-                .map_err(|e| e.to_string())?;
+                .map_err(Fail::Disk)?;
             Ok((
                 Response {
                     status,
@@ -207,7 +211,7 @@ impl ClientBuilder {
             .build()
             .map_err(|e| Error::new(0, "config", e.to_string()))?;
         let transfer = with_tls!(reqwest::blocking::Client::builder())
-            .timeout(None)
+            .timeout(self.transfer_timeout)
             .connect_timeout(TRANSFER_CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
@@ -220,7 +224,7 @@ impl ClientBuilder {
         let core = self.core(BlockingHttp {
             http,
             transfer,
-            transfer_timeout: self.transfer_timeout,
+            api_timeout: self.timeout,
             sleep,
         })?;
         Ok(Client {

@@ -21,8 +21,8 @@ use crate::error::{Error, Result};
 use crate::models::{Artifact, Invocation, Job, LogChunk, LogPage};
 use crate::runtimes::JobSpec;
 use crate::shared::{
-    take_page, transport_error, Batch, BoxFuture, Core, Kind, Request, Response, Tally, Transport,
-    Written,
+    take_page, transport_error, Batch, BoxFuture, Core, Fail, Kind, Request, Response, Tally,
+    Transport, Written,
 };
 
 /// reqwest's async clients and tokio's timer.
@@ -56,12 +56,12 @@ impl AsyncHttp {
 }
 
 impl Transport for AsyncHttp {
-    fn download_to<'a>(
-        &'a self,
+    fn download_to(
+        &self,
         req: Request,
-        path: &'a Path,
+        file: std::fs::File,
         limit: Option<u64>,
-    ) -> BoxFuture<'a, std::result::Result<(Response, Written), String>> {
+    ) -> BoxFuture<'_, std::result::Result<(Response, Written), Fail>> {
         Box::pin(async move {
             use tokio::io::AsyncWriteExt;
             let hide = req.hide_url();
@@ -69,7 +69,7 @@ impl Transport for AsyncHttp {
                 .build(req)
                 .send()
                 .await
-                .map_err(|e| transport_error(e, hide))?;
+                .map_err(|e| Fail::Net(transport_error(e, hide)))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
             if !(200..300).contains(&status) {
@@ -89,19 +89,18 @@ impl Transport for AsyncHttp {
                     Tally::new(None).done(),
                 ));
             }
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .await
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut file = tokio::fs::File::from_std(file);
             let mut tally = Tally::new(limit);
-            while let Some(c) = resp.chunk().await.map_err(|e| transport_error(e, hide))? {
+            while let Some(c) = resp
+                .chunk()
+                .await
+                .map_err(|e| Fail::Net(transport_error(e, hide)))?
+            {
                 tally.take(&c)?;
-                file.write_all(&c).await.map_err(|e| e.to_string())?;
+                file.write_all(&c).await.map_err(Fail::Disk)?;
             }
-            file.flush().await.map_err(|e| e.to_string())?;
-            file.sync_all().await.map_err(|e| e.to_string())?;
+            file.flush().await.map_err(Fail::Disk)?;
+            file.sync_all().await.map_err(Fail::Disk)?;
             Ok((
                 Response {
                     status,

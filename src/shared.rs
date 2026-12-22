@@ -45,9 +45,9 @@ use sha2::{Digest, Sha256};
 
 use crate::auto::{AutoPlan, JobSizeInfo};
 use crate::client::{
-    check_idempotency_key, derive_idempotency_key, new_idempotency_key, setup_idempotency_key,
-    EstimateHook, InvokeOptions, KeyLimits, LogSink, RunManyOptions, Spend, WaitOptions,
-    DEFAULT_KEY_SCOPES, IDEMPOTENCY_HEADER, REPLAYED_HEADER,
+    check_idempotency_key, check_job_key, derive_idempotency_key, new_idempotency_key,
+    setup_idempotency_key, EstimateHook, InvokeOptions, KeyLimits, LogSink, RunManyOptions, Spend,
+    WaitOptions, DEFAULT_KEY_SCOPES, IDEMPOTENCY_HEADER, REPLAYED_HEADER,
 };
 use crate::cuda_libs::Library;
 use crate::error::{Error, Result, GPU_REQUIRED};
@@ -82,6 +82,17 @@ pub(crate) struct Written {
     pub sha256: [u8; 32],
 }
 
+/// Why [`Transport::download_to`] stopped.
+#[derive(Debug)]
+pub(crate) enum Fail {
+    /// The request or a read of the body failed (code `connection`).
+    Net(String),
+    /// Writing the local file failed (code `io`).
+    Disk(std::io::Error),
+    /// The body passed the size recorded for it.
+    TooLarge(u64),
+}
+
 /// Counts and hashes what goes through it, and fails once it passes `limit`.
 pub(crate) struct Tally {
     hash: Sha256,
@@ -99,13 +110,10 @@ impl Tally {
     }
 
     /// Take `b`; an error once the total passes the limit.
-    pub fn take(&mut self, b: &[u8]) -> std::result::Result<(), String> {
+    pub fn take(&mut self, b: &[u8]) -> std::result::Result<(), Fail> {
         self.bytes += b.len() as u64;
-        if self.limit.is_some_and(|l| self.bytes > l) {
-            return Err(format!(
-                "the file is larger than the {} bytes recorded for it; stopped",
-                self.limit.unwrap_or(0)
-            ));
+        if let Some(l) = self.limit.filter(|l| self.bytes > *l) {
+            return Err(Fail::TooLarge(l));
         }
         self.hash.update(b);
         Ok(())
@@ -159,16 +167,17 @@ pub(crate) struct Response {
 pub(crate) trait Transport: Send + Sync {
     fn send(&self, req: Request) -> BoxFuture<'_, std::result::Result<Response, String>>;
     fn sleep(&self, d: Duration) -> BoxFuture<'_, ()>;
-    /// Send a presigned GET and write a 2xx body to `path` as it arrives (a
-    /// new file, never through a link), stopping once it passes `limit`
-    /// bytes; the answer (its body empty on a 2xx, else the error body) and
-    /// what was written.
-    fn download_to<'a>(
-        &'a self,
+    /// Send a presigned GET and write a 2xx body to `file` (new and empty)
+    /// as it arrives, stopping once it passes `limit` bytes, then flush and
+    /// sync it; the answer (its body empty on a 2xx, else the error body)
+    /// and what was written. A body that ends before its Content-Length is
+    /// a failed read.
+    fn download_to(
+        &self,
         req: Request,
-        path: &'a Path,
+        file: std::fs::File,
         limit: Option<u64>,
-    ) -> BoxFuture<'a, std::result::Result<(Response, Written), String>>;
+    ) -> BoxFuture<'_, std::result::Result<(Response, Written), Fail>>;
     /// Run blocking work (file reads and hashing, a relay stream's socket
     /// I/O): inline for the blocking client, on tokio's blocking pool for the
     /// async one.
@@ -238,6 +247,31 @@ pub(crate) struct Ready {
     body: Map<String, Value>,
     setup: String,
     held: bool,
+    /// The packages the body installs, when it has any: to find the job an
+    /// earlier call stored under this key (see [`Core::replay_stored_gpu`]).
+    pkgs: Option<Pkgs>,
+}
+
+/// A GPU job's package set, its project, and its body before the packages
+/// were added.
+pub(crate) struct Pkgs {
+    ps: gpu_setup::PackageSet,
+    project: String,
+    base: Map<String, Value>,
+}
+
+/// A download's `.part` file, removed when this is dropped while it still
+/// names one: the call's own error paths remove it first (off the async
+/// executor), so this is only the fallback for a dropped call, a plain
+/// best-effort removal.
+struct PartFile(Option<std::path::PathBuf>);
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// Removes a [`Slot::Pending`] that never became ready (an error, or a
@@ -300,7 +334,9 @@ impl<T: Transport> Core<T> {
     /// whether an earlier try of this request may have been stored with its
     /// answer lost (a connection error or a 5xx before it), so that a replay
     /// may be of this very request. A request with `key` is retried like a
-    /// GET, since a repeat cannot make a second job.
+    /// GET, since a repeat cannot make a second job. When such a request
+    /// fails after a lost answer, its error carries `details.answer_lost`
+    /// (see [`ambiguous`]): the first try may have been stored.
     async fn exchange(
         &self,
         method: Method,
@@ -351,7 +387,8 @@ impl<T: Transport> Core<T> {
                     let replayed = read_header(REPLAYED_HEADER)
                         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
                     if (300..400).contains(&status) {
-                        return Err(redirect_refused(status, &url, read_header("Location")));
+                        let e = redirect_refused(status, &url, read_header("Location"));
+                        return Err(mark_lost(e, lost && key.is_some()));
                     }
                     if (200..300).contains(&status) {
                         if resp.body.is_empty() {
@@ -372,13 +409,15 @@ impl<T: Transport> Core<T> {
                 Err(e) => {
                     let err = Error::new(0, "connection", e);
                     if !safe {
-                        return Err(err);
+                        return Err(mark_lost(err, lost && key.is_some()));
                     }
                     (err, true, None)
                 }
             };
             if !retryable || attempt >= self.max_retries {
-                return Err(err);
+                // A keyed submit refused after a try whose answer was lost
+                // may still have been stored by that try.
+                return Err(mark_lost(err, lost && key.is_some()));
             }
             lost |= ambiguous(&err);
             let wait = retry_wait(self.retry_base, self.retry_max, attempt, retry_after);
@@ -489,7 +528,7 @@ impl<T: Transport> Core<T> {
         on_estimate: Option<EstimateHook<'_>>,
     ) -> Result<Job> {
         let key = match spec.key() {
-            Some(k) => check_idempotency_key(k)?.to_string(),
+            Some(k) => check_job_key(k)?.to_string(),
             None => new_idempotency_key(),
         };
         self.submit_keyed(spec, on_estimate, &key).await
@@ -602,9 +641,7 @@ impl<T: Transport> Core<T> {
                     )
                     .await;
             }
-            return self
-                .post_job(ready.body, ready.setup, key, String::new())
-                .await;
+            return self.post_gpu(ready, key, owned).await;
         }
         // CPUs with the CUDA fallback: refused for a library that needs a GPU.
         let on_cpus = |info: &JobSizeInfo| {
@@ -643,7 +680,7 @@ impl<T: Transport> Core<T> {
                     .ready(&spec.with_mode(other), &libs, key, prior)
                     .await?;
                 self.hold(owned, &r).await;
-                self.post_job(r.body, r.setup, key, String::new()).await
+                self.post_gpu(r, key, owned).await
             }
         }
     }
@@ -722,13 +759,18 @@ impl<T: Transport> Core<T> {
             ));
         }
         let project = self.project_of(&body).await?;
+        let base = body;
+        let pkgs = |ps: gpu_setup::PackageSet, project: String, base: Map<String, Value>| {
+            Some(Pkgs { ps, project, base })
+        };
         if let Some(id) = prior.filter(|p| !p.is_empty()) {
-            let body = gpu_setup::add_packages(&body, &ps, &project, Some(id))?;
+            let body = gpu_setup::add_packages(&base, &ps, &project, Some(id))?;
             // Already held by this call: not held a second time.
             return Ok(Ready {
                 body,
                 setup: id.to_string(),
                 held: false,
+                pkgs: pkgs(ps, project, base),
             });
         }
         let names = ps.artifacts();
@@ -739,12 +781,20 @@ impl<T: Transport> Core<T> {
                 packages = ps.packages.len(),
                 "the GPU job's packages were installed before"
             );
-            let body = gpu_setup::add_packages(&body, &ps, &project, None)?;
-            return Ok(Ready::plain(body));
+            let body = gpu_setup::add_packages(&base, &ps, &project, None)?;
+            return Ok(Ready {
+                pkgs: pkgs(ps, project, base),
+                ..Ready::plain(body)
+            });
         }
         let (setup, held) = self.setup_for(&ps, &project, key).await?;
-        let body = gpu_setup::add_packages(&body, &ps, &project, Some(&setup))?;
-        Ok(Ready { body, setup, held })
+        let body = gpu_setup::add_packages(&base, &ps, &project, Some(&setup))?;
+        Ok(Ready {
+            body,
+            setup,
+            held,
+            pkgs: pkgs(ps, project, base),
+        })
     }
 
     fn lock_setups(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
@@ -1021,13 +1071,87 @@ impl<T: Transport> Core<T> {
         Ok((job, lost))
     }
 
+    /// Submit a body from [`Core::ready`] (a GPU job, or a CPU one with no
+    /// setup job). On `idempotency_key_reused`, the job an earlier call
+    /// stored under this key is looked for ([`Core::replay_stored_gpu`]).
+    async fn post_gpu(&self, gpu: Ready, key: &str, owned: &mut Option<String>) -> Result<Job> {
+        let r = match self
+            .post_job(gpu.body.clone(), gpu.setup.clone(), key, String::new())
+            .await
+        {
+            Err(e) if e.idempotency_key_reused() => {
+                self.replay_stored_gpu(&gpu, key).await.unwrap_or(Err(e))
+            }
+            other => other,
+        };
+        self.settle(owned, &r).await;
+        r
+    }
+
+    /// Once a call has its job, let go of a setup job it holds that the job
+    /// does not wait on (the job is a CPU fallback, or one stored earlier
+    /// that waits on another setup job).
+    async fn settle(&self, owned: &mut Option<String>, r: &Result<Job>) {
+        if let Ok(job) = r {
+            if owned.as_deref().is_some_and(|o| o != job.setup_job) {
+                self.release_setup(owned.take(), false).await;
+            }
+        }
+    }
+
+    /// A GPU submit answered `idempotency_key_reused`. An earlier call with
+    /// this key may have stored the job waiting (`after`) on a setup job
+    /// that has finished since, so this call's body (no `after`, or another
+    /// setup job) is not the stored one. The setup job's keys are replayed
+    /// (`{key}:setup`, then `:setup:2`, ... while the one found is unusable,
+    /// as [`Core::post_setup`] chose them) and the body that waits on each
+    /// is sent: the stored job, when one matches. A setup key that was not
+    /// stored makes a new setup job, which no stored job waits on: it is
+    /// cancelled, and None returned (as it is when nothing matches).
+    async fn replay_stored_gpu(&self, gpu: &Ready, key: &str) -> Option<Result<Job>> {
+        let p = gpu.pkgs.as_ref()?;
+        let setup = gpu_setup::setup_job(&p.ps, &p.project).ok()?;
+        for n in 1..=8 {
+            let k = if n == 1 {
+                setup_idempotency_key(key)
+            } else {
+                derive_idempotency_key(key, &format!(":setup:{n}"))
+            };
+            let j = self
+                .post_job(setup.clone(), String::new(), &k, String::new())
+                .await
+                .ok()?;
+            if !j.replayed {
+                event!(info, setup_job = %j.id, "no setup job was stored under this key; cancelling the one just made");
+                self.cancel_quietly(&j.id).await;
+                return None;
+            }
+            let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, Some(&j.id)).ok()?;
+            match self.post_job(body, j.id.clone(), key, String::new()).await {
+                Err(again) if again.idempotency_key_reused() => {}
+                other => {
+                    if other.is_ok() {
+                        event!(info, setup_job = %j.id, "found the job stored under this key, waiting on an earlier setup job");
+                    }
+                    return Some(other);
+                }
+            }
+            if !self.unusable(&j.id).await {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Submit a GPU job; if the coordinator refuses it for a GPU reason (no
     /// GPU hosts, account not verified for GPUs), cancel the setup job this
     /// call started and submit the CPU fallback instead, with the same key: a
     /// refused submit stores nothing, so the key is free. When the GPU submit
     /// answers `idempotency_key_reused`, the key may name this job's CPU
-    /// fallback from an earlier try, so the CPU body is sent with it too;
-    /// if that is refused as well, the first error is returned.
+    /// fallback from an earlier try, so the CPU body is sent with it too; if
+    /// that is refused as well, the key may name the GPU job waiting on an
+    /// earlier setup job ([`Core::replay_stored_gpu`]); else the first error
+    /// is returned.
     async fn submit_or_fall_back(
         &self,
         gpu: Ready,
@@ -1035,38 +1159,54 @@ impl<T: Transport> Core<T> {
         key: &str,
         owned: &mut Option<String>,
     ) -> Result<Job> {
-        match self.post_job(gpu.body, gpu.setup, key, String::new()).await {
-            Err(e) if gpu_refused(&e) || e.idempotency_key_reused() => {
-                let reused = e.idempotency_key_reused();
-                // The CPU job does not need it.
-                self.release_setup(owned.take(), false).await;
-                let body = match cpu_body() {
-                    Ok(b) => b,
-                    Err(_) if reused => return Err(e),
-                    Err(r) if r.code == GPU_REQUIRED => {
-                        let mut err = Error::new(
-                            0,
-                            GPU_REQUIRED,
-                            format!("the GPU job was refused ({}), and {}", e.message, r.message),
-                        );
-                        err.details = r.details;
-                        return Err(err);
-                    }
-                    Err(r) => return Err(r),
-                };
+        let e = match self
+            .post_job(gpu.body.clone(), gpu.setup.clone(), key, String::new())
+            .await
+        {
+            Err(e) if gpu_refused(&e) || e.idempotency_key_reused() => e,
+            other => return other,
+        };
+        let reused = e.idempotency_key_reused();
+        if !reused {
+            // The CPU job does not need it, unless an earlier try of the
+            // GPU submit may have been stored.
+            self.release_setup(owned.take(), ambiguous(&e)).await;
+        }
+        let cpu = match cpu_body() {
+            Ok(body) => {
                 let why = if reused {
                     "this idempotency key already names the CPU fallback of this job".to_string()
                 } else {
                     format!("the GPU job was refused ({})", e.message)
                 };
                 event!(info, reason = %why, "running on CPUs with the CUDA fallback");
-                match self.post_job(body, String::new(), key, why).await {
-                    Err(again) if again.idempotency_key_reused() => Err(e),
-                    other => other,
-                }
+                self.post_job(body, String::new(), key, why).await
+            }
+            Err(_) if reused => Err(e.clone()),
+            Err(r) if r.code == GPU_REQUIRED => {
+                let mut err = Error::new(
+                    0,
+                    GPU_REQUIRED,
+                    format!("the GPU job was refused ({}), and {}", e.message, r.message),
+                );
+                err.details = r.details;
+                return Err(err);
+            }
+            Err(r) => return Err(r),
+        };
+        let r = match cpu {
+            Err(again) if again.idempotency_key_reused() => {
+                let found = if reused {
+                    self.replay_stored_gpu(&gpu, key).await
+                } else {
+                    None
+                };
+                found.unwrap_or(Err(e))
             }
             other => other,
-        }
+        };
+        self.settle(owned, &r).await;
+        r
     }
 
     /// A finished job's result with what the SDK knows of the submit, and,
@@ -1393,7 +1533,7 @@ impl<T: Transport> Core<T> {
         // One key for every try of this item: a refused submit is not stored,
         // so trying it again with the same key is a new submit.
         let key = match spec.key() {
-            Some(k) => check_idempotency_key(k)?.to_string(),
+            Some(k) => check_job_key(k)?.to_string(),
             None => new_idempotency_key(),
         };
         let mut delay = Duration::from_secs(1);
@@ -1419,7 +1559,7 @@ impl<T: Transport> Core<T> {
             match self.submit_attempt(spec, hook, &key, &mut owned).await {
                 Ok(job) => break job,
                 // A slot frees when one of ours ends.
-                Err(e) if e.key_limit() == Some("concurrent_jobs") => {
+                Err(e) if e.key_limit() == Some("concurrent_jobs") && before(until, delay) => {
                     event!(
                         info,
                         delay_ms = delay.as_millis() as u64,
@@ -1906,13 +2046,25 @@ impl<T: Transport> Core<T> {
     }
 
     /// Write an artifact's file to `path` as it arrives, without holding it in
-    /// memory: first to a `.part` file next to it, renamed to `path` once
-    /// complete (and removed on failure). The bytes written.
+    /// memory: first to a `.part` file next to it, made before the download
+    /// starts (so a path that cannot be written fails at once), renamed to
+    /// `path` once complete, and removed on failure or when the call is
+    /// dropped. The bytes written.
     ///
     /// The artifact's record must give its size or its SHA-256: the download
     /// stops once it passes the size, and is kept only if its size and
-    /// SHA-256 match what is recorded.
+    /// SHA-256 match what is recorded. Local file errors have code `io`.
     pub async fn download_artifact_to(&self, artifact_id: &str, path: &Path) -> Result<u64> {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        if name.is_empty() {
+            return Err(Error::new(
+                0,
+                "invalid_request",
+                format!("download to {}: name a file", path.display()),
+            ));
+        }
+        let shown = path.display().to_string();
+        let io = |e: std::io::Error| Error::new(0, "io", format!("download to {shown}: {e}"));
         let record = self
             .request(
                 Method::GET,
@@ -1936,68 +2088,85 @@ impl<T: Transport> Core<T> {
         }
         let url = self.artifact_url(artifact_id).await?;
         let req = self.presigned(Method::GET, &url, vec![], None)?;
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        if name.is_empty() {
-            return Err(Error::new(
-                0,
-                "invalid_request",
-                format!("download to {}: name a file", path.display()),
-            ));
-        }
         // A name no one else uses, made new (never through a link), then
         // renamed over `path` (which replaces a link, not its target).
         name.push(format!(".{}.part", &new_idempotency_key()[..12]));
         let tmp = path.with_file_name(name);
-        let io = |e: std::io::Error| {
-            Error::new(
-                0,
-                "invalid_request",
-                format!("download to {}: {e}", path.display()),
-            )
-        };
-        let got = self.http.download_to(req, &tmp, size).await;
-        let (resp, w) = match got {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(Error::new(0, "connection", e));
-            }
-        };
-        if !(200..300).contains(&resp.status) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(storage_answer_error(&resp, &url));
-        }
-        let got_sha = hex(&w.sha256);
-        let wrong = if size.is_some_and(|s| s != w.bytes) {
-            Some(format!(
-                "{} bytes, not the {} recorded",
-                w.bytes,
-                size.unwrap_or(0)
-            ))
-        } else if sha.as_deref().is_some_and(|s| s != got_sha) {
-            Some("its SHA-256 is not the one recorded".to_string())
-        } else {
-            None
-        };
-        if let Some(why) = wrong {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(Error::new(
-                0,
-                "digest_mismatch",
-                format!("artifact {artifact_id}: the download is {why}; nothing was kept"),
-            ));
-        }
-        let n = w.bytes;
-        let (from, to) = (tmp.clone(), path.to_path_buf());
-        let moved = self
+        let (dest, t) = (path.to_path_buf(), tmp.clone());
+        let file = self
             .http
-            .blocking(Box::new(move || std::fs::rename(&from, &to)))
-            .await;
-        if let Err(e) = moved {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(io(e));
+            .blocking(Box::new(move || {
+                if std::fs::metadata(&dest).is_ok_and(|m| m.is_dir()) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory));
+                }
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&t)
+            }))
+            .await
+            .map_err(io)?;
+        let mut part = PartFile(Some(tmp.clone()));
+        let done = async {
+            let (resp, w) = self
+                .http
+                .download_to(req, file, size)
+                .await
+                .map_err(|f| match f {
+                    Fail::Net(m) => Error::new(0, "connection", m),
+                    Fail::Disk(e) => io(e),
+                    Fail::TooLarge(l) => Error::new(
+                        0,
+                        "digest_mismatch",
+                        format!("artifact {artifact_id}: the download is larger than the {l} bytes recorded; nothing was kept"),
+                    ),
+                })?;
+            if !(200..300).contains(&resp.status) {
+                return Err(storage_answer_error(&resp, &url));
+            }
+            let got_sha = hex(&w.sha256);
+            let wrong = if size.is_some_and(|s| s != w.bytes) {
+                Some(format!(
+                    "{} bytes, not the {} recorded",
+                    w.bytes,
+                    size.unwrap_or(0)
+                ))
+            } else if sha.as_deref().is_some_and(|s| s != got_sha) {
+                Some("its SHA-256 is not the one recorded".to_string())
+            } else {
+                None
+            };
+            if let Some(why) = wrong {
+                return Err(Error::new(
+                    0,
+                    "digest_mismatch",
+                    format!("artifact {artifact_id}: the download is {why}; nothing was kept"),
+                ));
+            }
+            let (from, to) = (tmp.clone(), path.to_path_buf());
+            self.http
+                .blocking(Box::new(move || std::fs::rename(&from, &to)))
+                .await
+                .map_err(io)?;
+            Ok(w.bytes)
         }
-        Ok(n)
+        .await;
+        match done {
+            Ok(n) => {
+                part.0 = None;
+                Ok(n)
+            }
+            Err(e) => {
+                if let Some(p) = part.0.take() {
+                    self.http
+                        .blocking(Box::new(move || {
+                            let _ = std::fs::remove_file(p);
+                        }))
+                        .await;
+                }
+                Err(e)
+            }
+        }
     }
 
     // -- programs ------------------------------------------------------------
@@ -2087,6 +2256,7 @@ impl<'a> Batch<'a> {
         }
         let mut keys = HashSet::new();
         for k in specs.iter().filter_map(JobSpec::key) {
+            check_job_key(k)?;
             if !keys.insert(k) {
                 return Err(Error::new(
                     0,
@@ -2214,6 +2384,7 @@ impl Ready {
             body,
             setup: String::new(),
             held: false,
+            pkgs: None,
         }
     }
 }
@@ -2231,8 +2402,24 @@ fn transient(e: &Error) -> bool {
 /// A failed request that the server may still have carried out, its answer
 /// lost: a connection error or timeout, a 5xx, or an unreadable 2xx. A 4xx
 /// is a refusal (a refused submit stores nothing).
+/// Also any error marked `answer_lost`: a keyed submit whose earlier try
+/// was ambiguous, so that the job may exist whatever the last try answered.
 fn ambiguous(e: &Error) -> bool {
-    e.code == "connection" || e.code == "decode" || e.status >= 500
+    e.code == "connection"
+        || e.code == "decode"
+        || e.status >= 500
+        || e.details.get(ANSWER_LOST) == Some(&Value::Bool(true))
+}
+
+/// The detail on an error of a keyed request whose earlier try may have
+/// been stored with its answer lost.
+pub(crate) const ANSWER_LOST: &str = "answer_lost";
+
+fn mark_lost(mut e: Error, lost: bool) -> Error {
+    if lost {
+        e.details.insert(ANSWER_LOST.into(), Value::Bool(true));
+    }
+    e
 }
 
 /// Whether waiting `delay` more still ends before `until` (None: never).
@@ -2358,23 +2545,43 @@ fn check_presigned_url(url: &str, allow_insecure: bool) -> Result<()> {
 }
 
 /// The error for a storage answer that is not 2xx. Only the `<Code>` and
-/// `<Message>` of an S3-style XML body are kept: such a body can also name
-/// the access key and the string that was signed.
+/// `<Message>` of an S3-style XML body are kept (such a body can also name
+/// the access key and the string that was signed), with any word that could
+/// be a URL or a signed parameter taken out. Any other body is dropped: it
+/// can echo the signed URL.
 fn storage_error(status: u16, body: &[u8]) -> Error {
     let text = String::from_utf8_lossy(&body[..body.len().min(4096)]);
     let tag = |t: &str| {
         let open = format!("<{t}>");
         let start = text.find(&open)? + open.len();
         let end = text[start..].find(&format!("</{t}>"))? + start;
-        Some(text[start..end].chars().take(200).collect::<String>())
+        Some(scrub(
+            &text[start..end].chars().take(200).collect::<String>(),
+        ))
     };
     let message = match (tag("Code"), tag("Message")) {
         (Some(c), Some(m)) => format!("{c}: {m}"),
         (Some(c), None) => c,
-        _ if text.contains('<') => format!("storage answered {status}"),
-        _ => text.chars().take(200).collect(),
+        _ => format!("storage answered {status}"),
     };
     Error::new(status, "storage", message)
+}
+
+/// `s` with each word that could carry a signature (a URL, a query, a
+/// `name=value`, an `X-Amz-` header or parameter) replaced by `[removed]`.
+fn scrub(s: &str) -> String {
+    s.split(' ')
+        .map(|w| {
+            let l = w.to_ascii_lowercase();
+            if w.contains(['?', '=', '&', '/']) || l.contains("x-amz-") || l.contains("signature=")
+            {
+                "[removed]"
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Whether a refused GPU submit can run on the CUDA fallback instead.
@@ -2522,7 +2729,19 @@ mod tests {
             storage_error(500, b"<html>AKID</html>").message,
             "storage answered 500"
         );
-        assert_eq!(storage_error(500, b"boom").message, "boom");
+        // A plain-text body can echo the signed URL: only the status is kept.
+        let plain = b"Request has expired: GET /blob?X-Amz-Signature=deadbeefsecret";
+        let e = storage_error(403, plain);
+        assert_eq!(e.message, "storage answered 403");
+        assert!(!format!("{e:?}").contains("deadbeef"));
+        // Words of an XML message that could carry it are taken out.
+        let xml = b"<Error><Code>AccessDenied</Code><Message>Denied for https://s.example/b?X-Amz-Signature=deadbeef and Signature=abc X-Amz-Credential</Message></Error>";
+        let e = storage_error(403, xml);
+        assert_eq!(
+            e.message,
+            "AccessDenied: Denied for [removed] and [removed] [removed]"
+        );
+        assert!(!format!("{e:?}").contains("deadbeef"));
     }
 
     #[test]

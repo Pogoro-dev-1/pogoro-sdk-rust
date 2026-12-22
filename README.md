@@ -206,7 +206,8 @@ let spec = JobSpec::shell("python train.py").gpu_enabled(true);
   can install `packages`.
 - A GPU is tried only when Pogoro publishes GPU prices and you did not size
   the job (`.cpu`, `.ram_mb`). A refused GPU submit started nothing, so
-  nothing runs twice (a setup job made for it is cancelled). With
+  nothing runs twice (a setup job sent for it is left to run: its output is
+  the package cache the next GPU job reuses). With
   `.auto()`, CUDA code that gets no GPU goes to CPUs the same way (reason
   `cuda_fallback`).
 - On CPUs with AMX or AVX512-BF16, CUDA float16 autocast becomes bfloat16;
@@ -268,28 +269,29 @@ packages and index URLs); the GPU job waits for it (`after`) and unpacks them.
 The next GPU job with the same packages reuses those artifacts, with no setup
 job.
 
-- The setup job is sent with the submit's idempotency key plus `:setup`, so a
-  retried submit finds the same one. Jobs of one `run_many` (or calls on one
-  client) that need the same packages share it while it has not failed.
-- It is cancelled only when this client made it (not a replay of an earlier
-  key, though a replay that answers its own lost first try counts as made),
-  no submitted job waits on it, and no other call is still using it. A GPU
-  submit that was refused (a 4xx) cancels a setup job no one else needs; one
-  whose answer was lost (a connection error, a 5xx, an unreadable answer)
-  does not, since the GPU job may exist. Nor does a refusal after such a lost
-  answer: its error has `details.answer_lost` set. `run_many` keeps it while
-  it waits out a key's limit of jobs at once.
-- A replayed setup job that failed, was cancelled or is gone is not waited
-  on: a new one is sent with the key plus `:setup:2` (then `:3`, ...).
+- **The SDK never cancels setup jobs.** A setup job's key comes from its
+  package set (`pgr-setup:<sha256>`, the SHA-256 of the setup job's body in
+  canonical JSON), so all calls with the same packages share one setup job
+  within the idempotency window (24 hours), and its output (the package
+  cache) is reused. A GPU submit that is refused after its setup job was
+  sent leaves that setup job running; it may bill for up to about an hour of
+  2-CPU time.
+- Calls on one client that need the same packages at the same time share
+  one request for it; calls in other processes get a replay of the same job.
+- A setup job that failed, was cancelled or is gone is not waited on: the
+  next key (`pgr-setup:<sha256>:2`, then `:3`) is tried. When all three are
+  dead the submit fails with code `setup_failed` (`pogoro::SETUP_FAILED`),
+  `details.setup_job` naming the last one. A setup job's status that cannot
+  be read is returned as the error.
 - A retry with your own key after the setup job has finished sends a body
-  that no longer names the setup job (`after`), since the packages are
-  ready. When that answers `idempotency_key_reused`, the client replays the
-  setup job's key to find the setup job the first try waited on, and sends
-  the body that waits on it, which replays the stored job. If no setup job
-  was stored under the key (it named another job), the lookup has just made
-  one: it is cancelled, and the error returned.
-- Your own key may not end in `:setup` or `:setup:<n>`; such a submit fails
-  with code `invalid_request` before anything is sent.
+  without `after`, since the packages are ready. When that answers
+  `idempotency_key_reused`, the client sends the setup job's key again to
+  learn its id (the API has no lookup by key) and sends the body that waits
+  on it, which replays the stored job. If no setup job existed under that
+  key, that request makes one, which is left running, and the first error is
+  returned.
+- Your own key may not start with `pgr-setup:`; such a submit fails with code
+  `invalid_request` before anything is sent.
 - **Trust:** the artifacts are reused by name. Anyone who can write artifacts
   in that project (any API key of the account with the `artifacts` scope)
   could put other files under those names, and the next GPU job would unpack
@@ -311,8 +313,9 @@ let results = c.run_many(&specs, RunManyOptions { parallel: 10, max_cost_usd: So
 - `parallel`: how many jobs run at the same time (default 4), each on its own
   thread (with `AsyncClient`, concurrently in the calling task).
 - `max_cost_usd`: the most all of them may cost together. Past it nothing
-  more starts, the running jobs are cancelled and the error code is
-  `budget_exceeded`.
+  more starts, the running jobs are cancelled (also after another error
+  stopped the batch; that error is then the one returned) and the error code
+  is `budget_exceeded`.
 - `job_max_cost_usd` caps each job; `timeout` is per job (default 1 hour).
 - `on_done(index, &result)`: called as each job ends.
 - `run_many_settled`: an error takes that item's place in the results instead
@@ -328,7 +331,10 @@ An error that does not pass (an invalid spec, a 400, 403 or 404, a job that
 waited past `timeout`) fails that item: `run_many` then submits nothing
 more, lets the jobs already running finish, and returns that error
 (`run_many_settled` records it and carries on). Only `max_cost_usd` cancels
-the other jobs.
+the other jobs. A job answered as a replay (`Idempotent-Replayed`, made by an
+earlier delivery) is never cancelled by `run_many`, not by its `timeout` nor
+by a cost limit. Its wait for a key's limit of jobs at once ends with the
+item's `timeout`.
 
 ## Split jobs
 
@@ -588,13 +594,13 @@ println!("{}", job.replayed);   // true when this key had already made this job
   to CPUs), the CPU job is sent with the key, which replays it; if that is
   refused too, the first error is returned. (Before 0.4.2 the CPU job had the
   key plus `:cpu`; `fallback_idempotency_key` is deprecated.)
-- A GPU job's setup job (see Libraries that need CUDA) has the key plus
-  `:setup`, hashed down when that would pass 128 characters.
+- A GPU job's setup job (see Libraries that need CUDA) has a key of its own,
+  `pgr-setup:` and the SHA-256 of its body; keys starting `pgr-setup:` are
+  reserved.
+- A submit whose 2xx answer names no job (empty, `null`, not an object, no
+  `id`) is asked again with the same key, then fails with code `decode`.
 - In `run_many`, give each spec its own key (the same key on two specs is
-  refused); a spec without one gets a random key, kept while it waits out a
-  key's limit of jobs at once. That wait ends with the item's `timeout`.
-- A submit that fails after a try whose answer was lost (so the job may
-  exist) has `details.answer_lost` set to `true`.
+  refused); a spec without one gets a random key, kept for all its tries.
 - `c.submit_body(body, Some(key))` sends a body from `plan` or `build` the
   same way.
 - A coordinator that does not support keys ignores them; there a retried
@@ -651,7 +657,11 @@ can pass it by one read's worth before it is cancelled; the error code is
 
 - `invoke` and `follow` cancel the job when the wait times out
   (`wait_timeout`) or passes `max_cost_usd`, and only then. Cancelling a job
-  that already finished is not an error.
+  that already finished is not an error, and a cancel that fails for a
+  passing reason is tried again.
+- Each job and log read of a wait is cut short at the wait's deadline, so a
+  hanging read cannot hold it past its timeout. A log page that brings
+  nothing past what was read ends the log read.
 - A timeout too large to add to the clock (`Duration::MAX`) means no
   deadline; client settings are capped at a year. Nothing panics on them.
 - The wait is `InvokeOptions::timeout`, **600 s by default, queueing
@@ -688,9 +698,9 @@ can pass it by one read's worth before it is cancelled; the error code is
 
 Every failure is a `pogoro::Error` with `status` (0 for client-side),
 `code`, `message` and `details`. `key_limit()` is set for a key at its limit;
-`idempotency_key_reused()` is true for a key that named another job;
-`details.answer_lost` is true when a submit failed after a try whose answer
-was lost, so the job may exist; code `io` is a local file error of
+`idempotency_key_reused()` is true for a key that named another job; code
+`setup_failed` is a GPU job's setup job that failed under each of its keys
+(`details.setup_job`); code `io` is a local file error of
 `download_artifact_to`; code
 `gpu_required` names (in `details.libraries`) the libraries that need a GPU.
 `build_linux` fails with `build_tool_missing` (what to install) or

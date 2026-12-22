@@ -9,6 +9,19 @@
   CPUs. If it is delivered again on 0.4.2, the new key names no job, so a
   second CPU job can start. Drain such retries before upgrading, or give
   them new keys.
+- **The SDK never cancels setup jobs.** A setup job's key comes from its
+  package set (`pgr-setup:<sha256>`), so all calls with the same packages
+  share one setup job within the idempotency window, and its output (the
+  package cache) is reused. A GPU submit that is refused after its setup job
+  was sent leaves that setup job running; it may bill for up to about an
+  hour of 2-CPU time.
+- A redelivery on 0.4.2 of a GPU job with packages that was submitted on
+  0.4.1 or earlier may answer `idempotency_key_reused` once: its stored body
+  waits on a setup job sent under the old key (random, or `<key>:setup`),
+  which the resend after a reused key cannot find, so the original error is
+  returned. Drain such retries before upgrading, or give them new keys.
+- Idempotency keys starting with `pgr-setup:` are now refused (code
+  `invalid_request`); the SDK sends setup jobs with them.
 
 ### Security
 
@@ -58,35 +71,40 @@
 - **Timeouts:** values too large for the clock (`Duration::MAX`) no longer
   overflow or panic. Such a wait has no deadline, and client settings are
   capped at a year.
-- **Setup jobs:**
-  - They are now sent with the key `<submit key>:setup`, so a retried submit
-    finds the same setup job instead of starting a second one. They used to
-    get a random key.
-  - Items of one `run_many`, or calls on one client, that need the same
-    packages share one setup job while it has not failed.
-  - On every path (the CPU fallback, `submit` errors, the auto path), a
-    setup job is cancelled only when all of these hold:
-    - this client made it (not a replay of an earlier key);
-    - no submitted job waits on it;
-    - no other call holds it.
-
-    So `run_many` keeps it while it waits out a concurrency limit. That
-    wait now ends with the item's `timeout`.
-  - A replayed setup job that failed, was cancelled or is gone is not
-    waited on. A new one is sent with `<key>:setup:2`, then `:3`, and so on.
-  - Only a refusal (4xx) cancels the setup job. A lost answer (a connection
-    error, a 5xx, an unreadable answer) does not, since the GPU job may
-    exist; nor does a refusal (a 429, say) after a lost answer. Such an
-    error has `details.answer_lost` set. A replay that answers the setup
-    submit's own lost first try counts as made by this client.
+- **Setup jobs** (the same design in all three SDKs):
+  - The SDK never cancels a setup job, on any path: a refusal, an error, an
+    abort, a timeout, a batch stop, a cost limit or a CPU fallback. Each
+    rule for when cancelling one was safe turned out to have a case that
+    cancelled a setup job a stored GPU job still waited on, so that job
+    could never run.
+  - A setup job's key is `pgr-setup:` and the SHA-256 (lowercase hex) of its
+    body in canonical JSON (keys sorted, no whitespace, UTF-8), which are
+    the bytes sent. Calls, batch items, retries, redeliveries and processes
+    with the same packages replay one setup job. They used to get a random
+    key.
+  - A replayed setup job is read: one that failed, was cancelled or is gone
+    moves to `pgr-setup:<sha256>:2`, then `:3`; past that the submit fails
+    with `setup_failed`, naming the last one. A status that can't be read is
+    returned as the error.
+  - Calls on one client share one lookup of a setup job.
   - A retry with your own key after the setup job has finished sends a body
-    without `after`. When that answers `idempotency_key_reused`, the setup
-    job's key is replayed and the body that waits on it sent, which replays
-    the stored job. If no setup job was stored under the key, the one the
-    lookup made is cancelled and the error returned. A setup job lost in a
-    connection error during that lookup cannot be cancelled.
-  - User keys that end in `:setup` or `:setup:<n>` are refused
-    (`invalid_request`), so they can't name another job's setup job.
+    without `after`. When that answers `idempotency_key_reused`, the client
+    sends the setup job's key again to learn its id (the API has no lookup
+    by key) and sends the body that waits on it, which replays the stored
+    job. If no setup job existed, that request makes one, which is left
+    running, and the first error is returned.
+- **Submits:** a 2xx that names no job (empty, `null`, not an object, no
+  `id`) is a `decode` error, sent again with the same key.
+- **Waits:** each job and log read of a wait is cut short at the wait's
+  deadline. A log page that brings nothing past `after_seq` ends the log
+  read, so `follow` cannot loop on a server that ignores it. A cancel is
+  retried like a keyed submit.
+- **`run_many`:** a job answered with `Idempotent-Replayed` (made by an
+  earlier delivery) is never cancelled, not by the item's `timeout` nor by
+  a cost limit. Past `max_cost_usd` the running jobs are cancelled even when
+  an earlier error had already stopped the batch; that error is still the
+  one returned. The wait for a free slot (`concurrent_jobs`) ends with the
+  item's `timeout`.
 - **The CPU fallback** is sent with the submit's own key. A refused submit
   stores nothing, so the key is free.
   - A GPU submit that answers `idempotency_key_reused` now tries the CPU

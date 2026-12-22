@@ -314,8 +314,9 @@ impl Client {
     /// GPU (PyCUDA, TensorRT, ...) is refused before anything is sent (code
     /// [`crate::GPU_REQUIRED`]). A GPU job that needs packages gets them
     /// installed first, in their CUDA 12 builds, by a setup job it waits for
-    /// ([`Job::setup_job`]); the next GPU job with the same packages reuses
-    /// them. Each submit carries an idempotency key, so a submit that failed on
+    /// ([`Job::setup_job`]), which is never cancelled and is shared by every
+    /// call with the same packages; the next GPU job with the same packages
+    /// reuses them. Each submit carries an idempotency key, so a submit that failed on
     /// the way is sent again without starting a second job.
     ///
     /// ```no_run

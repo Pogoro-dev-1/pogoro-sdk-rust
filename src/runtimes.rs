@@ -324,9 +324,9 @@ impl JobSpec {
     /// same key and the same job return the job already made
     /// ([`crate::Job::replayed`]); the same key with a different job fails with
     /// code [`crate::IDEMPOTENCY_KEY_REUSED`]. Without one, each submit gets a
-    /// random key, the same on all its retries. A key may not end in
-    /// `:setup` or `:setup:<n>` (the keys of setup jobs): the submit fails
-    /// with code `invalid_request`.
+    /// random key, the same on all its retries. A key may not start with
+    /// `pgr-setup:` (the prefix of setup jobs' keys): the submit fails with
+    /// code `invalid_request`.
     pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
         self.idempotency_key = Some(key.into());
         self

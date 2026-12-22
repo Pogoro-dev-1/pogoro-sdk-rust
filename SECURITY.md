@@ -67,6 +67,10 @@ lists and relay tickets.
   artifacts in the job's project (`pgr-pkgs-<hash>-0` and `-1`, the
   hash covering the image, architecture, packages and index URLs). Later GPU
   jobs with the same packages reuse those artifacts by name.
+- The setup job's idempotency key is derived from its body
+  (`pgr-setup:<sha256>`), so any call of the account with the same packages
+  within 24 hours replays the same setup job. The SDK never cancels setup
+  jobs.
 - Anyone who can write artifacts in that project, whether a person or an API
   key with the `artifacts` scope, can therefore change what later GPU jobs
   unpack and run. Give artifact-write access only to people and code you

@@ -89,10 +89,13 @@ pub struct St {
     pub job_errors: HashMap<String, u16>,
     /// Keep idempotency keys as the coordinator does: a stored key with the
     /// same body is replayed (`Idempotent-Replayed: true`), with another body
-    /// is 422 `idempotency_key_reused`. Only made jobs are stored.
+    /// is 422 `idempotency_key_reused`. Only made jobs (and scripted 2xx
+    /// answers) are stored.
     pub idem: bool,
     /// Key to the body, status and answer stored for it.
     pub stored: HashMap<String, (Value, u16, Value)>,
+    /// Job id to the cost its reads give (`running_cost_micros`).
+    pub costs: HashMap<String, i64>,
 }
 
 /// Start the fake coordinator: its URL and its state.
@@ -145,6 +148,15 @@ impl Fake {
 
     pub fn posts(&self) -> Vec<Value> {
         self.st().posts.clone()
+    }
+
+    /// The keys of every setup job submit (`pgr-setup:...`), in order.
+    pub fn setup_keys(&self) -> Vec<String> {
+        self.submits()
+            .into_iter()
+            .filter_map(|s| s.key)
+            .filter(|k| k.starts_with("pgr-setup:"))
+            .collect()
     }
 
     /// Every POST /v1/jobs, answered or not.
@@ -312,6 +324,10 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                 }
                 Some(Step::Answer(code, out, h)) => {
                     s.posts.push(body.clone());
+                    // A scripted job is stored like a made one.
+                    if let (Some(k), true, true) = (key, s.idem, (200..300).contains(&code)) {
+                        s.stored.insert(k, (body.clone(), code, out.clone()));
+                    }
                     (code, out, h)
                 }
                 None => match stored {
@@ -464,9 +480,11 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                 .cloned()
                 .unwrap_or_else(|| "succeeded".into());
             let code = if status == "succeeded" { 0 } else { 1 };
+            let cost = s.costs.get(&id).copied().unwrap_or(0);
             (
                 200,
-                json!({"id": id, "status": status, "image": "i", "exit_code": code}),
+                json!({"id": id, "status": status, "image": "i", "exit_code": code,
+                       "running_cost_micros": cost}),
                 vec![],
             )
         }

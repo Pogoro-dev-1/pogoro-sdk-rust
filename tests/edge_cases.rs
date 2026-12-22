@@ -337,12 +337,12 @@ fn a_plain_text_storage_error_keeps_only_its_status() {
     assert!(!format!("{e:?}").contains("deadbeef"), "{e:?}");
 }
 
-// -- setup jobs after a lost answer ---------------------------------------------
+// -- setup jobs are never cancelled ------------------------------------------
 
 #[test]
-fn a_lost_answer_then_429_keeps_the_setup_job() {
+fn a_lost_answer_then_429s_leaves_the_setup_job_running() {
     // The GPU submit's first try was stored, its answer lost; the retries
-    // are rate limited until they run out. The job may wait on its setup job.
+    // are rate limited until they run out.
     let f = Fake::new();
     {
         let mut s = f.st();
@@ -357,30 +357,11 @@ fn a_lost_answer_then_429_keeps_the_setup_job() {
         .submit(&gpu_spec().idempotency_key("k"))
         .unwrap_err();
     assert_eq!(e.status, 429);
-    assert_eq!(e.details.get("answer_lost"), Some(&json!(true)));
     assert!(f.st().cancelled.is_empty(), "{:?}", f.st().cancelled);
 }
 
 #[test]
-fn a_refusal_with_no_lost_answer_still_cancels_the_setup_job() {
-    let f = Fake::new();
-    {
-        let mut s = f.st();
-        s.script.push_back(queued("j1"));
-        for _ in 0..4 {
-            s.script.push_back(err(429, "rate_limited", "slow down"));
-        }
-    }
-    let e = f
-        .client
-        .submit(&gpu_spec().idempotency_key("k"))
-        .unwrap_err();
-    assert!(e.details.get("answer_lost").is_none());
-    assert_eq!(f.st().cancelled, ["j1"]);
-}
-
-#[test]
-fn run_many_keeps_the_setup_job_after_a_lost_answer_then_429s() {
+fn run_many_leaves_the_setup_job_running_after_a_lost_answer_then_429s() {
     let f = Fake::new();
     {
         let mut s = f.st();
@@ -401,54 +382,303 @@ fn run_many_keeps_the_setup_job_after_a_lost_answer_then_429s() {
     assert!(f.st().cancelled.is_empty(), "{:?}", f.st().cancelled);
 }
 
-// -- run_many's wait for a free slot ends with its timeout ----------------------
-
 #[test]
-fn run_many_waits_out_a_limit_of_jobs_at_once_only_within_its_timeout() {
+fn no_path_cancels_a_setup_job() {
+    // A refusal, a wait that runs out, a batch stopped by an item's error, a
+    // batch over its cost limit, and a CPU fallback: the main jobs the SDK
+    // made may be cancelled, the setup job (j1) never.
+    let setup_cancelled = |f: &Fake| f.st().cancelled.iter().any(|c| c == "j1");
+    // Refused.
     let f = Fake::new();
-    for _ in 0..30 {
-        f.st().script.push_back(Step::Answer(
-            429,
-            json!({"error": {"code": "key_limit_reached", "message": "at the limit", "limit": "concurrent_jobs"}}),
-            vec![],
-        ));
-    }
+    f.st().script.push_back(queued("j1"));
+    f.st()
+        .script
+        .push_back(err(402, "payment_required", "add credit"));
+    f.client.submit(&gpu_spec()).unwrap_err();
+    assert!(!setup_cancelled(&f));
+    // The wait runs out: the GPU job is cancelled, its setup job is not.
+    let f = Fake::new();
+    f.st().status.insert("j2".into(), "running".into());
     let e = f
         .client
-        .run_many(
-            &[JobSpec::shell("true")],
-            RunManyOptions {
+        .invoke(
+            &gpu_spec(),
+            pogoro::InvokeOptions {
                 timeout: Duration::from_millis(1),
                 ..Default::default()
             },
         )
         .unwrap_err();
-    assert_eq!(e.key_limit(), Some("concurrent_jobs"));
-    assert_eq!(f.submits().len(), 1);
-    // Within the timeout it waits (the fake's sleep is instant).
+    assert_eq!(e.code, "wait_timeout");
+    assert_eq!(f.st().cancelled, ["j2"]);
+    // A batch stopped by one item's error.
     let f = Fake::new();
-    for _ in 0..3 {
-        f.st().script.push_back(Step::Answer(
-            429,
-            json!({"error": {"code": "key_limit_reached", "message": "at the limit", "limit": "concurrent_jobs"}}),
-            vec![],
-        ));
+    {
+        let mut s = f.st();
+        s.script.push_back(queued("j1"));
+        s.script
+            .push_back(err(400, "invalid_request", "bad env name"));
     }
     f.client
-        .run_many(&[JobSpec::shell("true")], RunManyOptions::default())
+        .run_many(
+            &[gpu_spec(), JobSpec::shell("true")],
+            RunManyOptions {
+                parallel: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(!setup_cancelled(&f));
+    // Over the batch's cost limit: the first GPU job (j2) costs, the
+    // second (j3) is still running and is cancelled; the setup job is not.
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.status.insert("j1".into(), "running".into());
+        s.costs.insert("j2".into(), 10);
+        s.status.insert("j3".into(), "running".into());
+    }
+    let e = f
+        .client
+        .run_many(
+            &[gpu_spec(), gpu_spec()],
+            RunManyOptions {
+                parallel: 2,
+                max_cost_usd: Some(0.0),
+                // The fake keeps a cancelled job running: end its wait.
+                timeout: Duration::from_millis(500),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(e.code, "budget_exceeded");
+    assert!(!setup_cancelled(&f), "{:?}", f.st().cancelled);
+    // The GPU job refused for a GPU reason: it runs on CPUs.
+    let f = Fake::new();
+    f.st().gpu = true;
+    f.st().refuse = Some(Box::new(|b| {
+        b.get("class").map(|_| {
+            (
+                403,
+                json!({"code": "identity_required", "message": "GPU classes need a verified account"}),
+            )
+        })
+    }));
+    let job = f
+        .client
+        .submit(
+            &JobSpec::shell("python v.py")
+                .gpu_enabled(true)
+                .packages(["onnxruntime"])
+                .source("v.py", "import onnxruntime\n"),
+        )
         .unwrap();
-    assert_eq!(f.submits().len(), 4);
+    assert!(!job.fallback.is_empty());
+    assert!(f.st().cancelled.is_empty());
 }
 
-// -- reserved key suffixes --------------------------------------------------------
+#[cfg(feature = "async")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aborted_async_submit_leaves_the_setup_job_running() {
+    // Dropped while the GPU submit waits to try again, after the setup job
+    // was sent.
+    let (url, st) = common::start();
+    {
+        let mut s = st.lock().unwrap();
+        s.script.push_back(queued("j1"));
+        for _ in 0..4 {
+            s.script.push_back(err(503, "unavailable", "deploying"));
+        }
+    }
+    let c = pogoro::AsyncClient::builder(&url, "k")
+        .gpu_enabled(false)
+        .build_async()
+        .unwrap();
+    let spec = gpu_spec();
+    let r = tokio::time::timeout(Duration::from_millis(300), c.submit(&spec)).await;
+    assert!(r.is_err(), "dropped mid-way");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let s = st.lock().unwrap();
+    assert!(s.posts.len() >= 2, "the setup and GPU submits were sent");
+    assert!(s.cancelled.is_empty(), "{:?}", s.cancelled);
+}
+
+// -- one setup job per package set ------------------------------------------------
 
 #[test]
-fn keys_ending_like_a_setup_key_are_refused() {
+fn clients_and_items_with_the_same_packages_send_one_setup_key() {
     let f = Fake::new();
-    for k in ["a:setup", "a:setup:2", "x:setup:10"] {
+    f.st().idem = true;
+    f.client
+        .run_many(
+            &[
+                gpu_spec().idempotency_key("a"),
+                JobSpec::shell("python w.py")
+                    .gpu(Gpu::Small)
+                    .packages(["onnxruntime"])
+                    .source("w.py", "import cupy\nimport onnxruntime\n")
+                    .idempotency_key("b"),
+            ],
+            RunManyOptions {
+                parallel: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let c2 = pogoro::Client::builder(&f.url, "k")
+        .sleep(|_| {})
+        .gpu_enabled(false)
+        .build()
+        .unwrap();
+    let job = c2.submit(&gpu_spec().idempotency_key("c")).unwrap();
+    let keys = f.setup_keys();
+    assert!(keys.iter().all(|k| *k == keys[0]), "{keys:?}");
+    // The coordinator made one setup job; the rest were replays of it.
+    let s = f.st();
+    let made: Vec<&Value> = s
+        .posts
+        .iter()
+        .filter(|b| b.get("class").is_none())
+        .collect();
+    assert_eq!(made.len(), 1);
+    assert_eq!(job.setup_job, "j1");
+}
+
+#[cfg(feature = "async")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_calls_share_one_setup_request() {
+    let (url, st) = common::start();
+    st.lock().unwrap().idem = true;
+    let c = pogoro::AsyncClient::builder(&url, "k")
+        .gpu_enabled(false)
+        .build_async()
+        .unwrap();
+    let specs: Vec<JobSpec> = (0..4)
+        .map(|i| {
+            JobSpec::shell(format!("python p{i}.py"))
+                .gpu(Gpu::Small)
+                .packages(["onnxruntime"])
+                .source(format!("p{i}.py"), "import cupy\nimport onnxruntime\n")
+        })
+        .collect();
+    let futs: Vec<_> = specs.iter().map(|s| c.submit(s)).collect();
+    let mut ids = vec![];
+    for f in futs {
+        ids.push(f);
+    }
+    let jobs = futures_join(ids).await;
+    let s = st.lock().unwrap();
+    let setup_posts = s
+        .seen
+        .iter()
+        .filter(|x| {
+            x.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("pgr-setup:"))
+        })
+        .count();
+    assert_eq!(setup_posts, 1, "one request for the four calls");
+    for j in jobs {
+        assert_eq!(j.unwrap().setup_job, "j1");
+    }
+}
+
+#[cfg(feature = "async")]
+async fn futures_join<F: std::future::Future>(fs: Vec<F>) -> Vec<F::Output> {
+    let handles: Vec<_> = fs.into_iter().map(Box::pin).collect();
+    let mut out = Vec::with_capacity(handles.len());
+    // Poll them together: a tiny join_all.
+    let mut slots: Vec<Option<F::Output>> = (0..handles.len()).map(|_| None).collect();
+    let mut handles: Vec<Option<std::pin::Pin<Box<F>>>> = handles.into_iter().map(Some).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (i, h) in handles.iter_mut().enumerate() {
+            if let Some(f) = h {
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(v) => {
+                        slots[i] = Some(v);
+                        *h = None;
+                    }
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    for s in slots {
+        out.push(s.expect("every future ended"));
+    }
+    out
+}
+
+#[test]
+fn dead_setup_jobs_move_to_the_next_key_then_fail() {
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        for id in ["j7", "j8", "j9"] {
+            s.script.push_back(Step::Answer(
+                201,
+                json!({"id": id, "status": "queued", "image": "i"}),
+                vec![("Idempotent-Replayed", "true")],
+            ));
+        }
+        s.status.insert("j7".into(), "failed".into());
+        s.status.insert("j8".into(), "cancelled".into());
+        s.job_errors.insert("j9".into(), 404);
+    }
+    let e = f
+        .client
+        .submit(&gpu_spec().idempotency_key("k"))
+        .unwrap_err();
+    assert_eq!(e.code, "setup_failed");
+    assert_eq!(e.details.get("setup_job"), Some(&json!("j9")));
+    let keys = f.setup_keys();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[1], format!("{}:2", keys[0]));
+    assert_eq!(keys[2], format!("{}:3", keys[0]));
+    assert!(f.st().cancelled.is_empty());
+    // No GPU job was sent.
+    assert!(f.submits().iter().all(|s| s.key.as_deref() != Some("k")));
+}
+
+#[test]
+fn a_setup_status_that_cannot_be_read_is_an_error() {
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.script.push_back(Step::Answer(
+            201,
+            json!({"id": "j7", "status": "queued", "image": "i"}),
+            vec![("Idempotent-Replayed", "true")],
+        ));
+        s.job_errors.insert("j7".into(), 503);
+    }
+    let e = f.client.submit(&gpu_spec()).unwrap_err();
+    assert_eq!(e.status, 503);
+    // Read again past its own retries, then returned: no guess.
+    assert_eq!(f.setup_keys().len(), 1);
+}
+
+// -- reserved key prefix ----------------------------------------------------------
+
+#[test]
+fn keys_with_the_setup_prefix_are_refused() {
+    let f = Fake::new();
+    for k in ["pgr-setup:x", "pgr-setup:"] {
         let e = f
             .client
             .submit(&JobSpec::shell("true").idempotency_key(k))
+            .unwrap_err();
+        assert_eq!(e.code, "invalid_request", "{k}");
+        let e = f
+            .client
+            .submit_body(serde_json::Map::new(), Some(k))
             .unwrap_err();
         assert_eq!(e.code, "invalid_request", "{k}");
     }
@@ -457,14 +687,21 @@ fn keys_ending_like_a_setup_key_are_refused() {
         .run_many(
             &[
                 gpu_spec().idempotency_key("a"),
-                JobSpec::shell("true").idempotency_key("a:setup"),
+                JobSpec::shell("true").idempotency_key("pgr-setup:abc"),
             ],
             RunManyOptions::default(),
         )
         .unwrap_err();
     assert_eq!(e.code, "invalid_request");
     assert!(f.submits().is_empty(), "nothing is sent");
-    for k in ["setup", "a:setupx", "a:setup:x", "a:setup:", "a-setup"] {
+    // `:setup` keys are no longer reserved, and a 128-character key is fine.
+    for k in [
+        "a:setup",
+        "a:setup:2",
+        "pgr-setupx",
+        "setup",
+        &"k".repeat(128),
+    ] {
         f.client
             .submit(&JobSpec::shell("true").idempotency_key(k))
             .unwrap_or_else(|e| panic!("{k}: {e}"));
@@ -479,11 +716,7 @@ fn stored_gpu_job_with_finished_setup(f: &Fake) {
     {
         let mut s = f.st();
         s.idem = true;
-        s.script.push_back(Step::Answer(
-            201,
-            json!({"id": "j1", "status": "queued", "image": "i"}),
-            vec![],
-        ));
+        s.script.push_back(queued("j1"));
         s.script.push_back(Step::Lost);
         for _ in 0..3 {
             s.script.push_back(err(503, "unavailable", "deploying"));
@@ -495,16 +728,7 @@ fn stored_gpu_job_with_finished_setup(f: &Fake) {
         .unwrap_err();
     assert_eq!(e.status, 503);
     let mut s = f.st();
-    // The scripted setup answer is stored as the coordinator would.
     let setup = s.posts[0].clone();
-    s.stored.insert(
-        "k:setup".into(),
-        (
-            setup.clone(),
-            201,
-            json!({"id": "j1", "status": "queued", "image": "i"}),
-        ),
-    );
     for o in setup["outputs"].as_array().unwrap() {
         let n = o["artifact"].as_str().unwrap().to_string();
         s.artifacts.insert(n, 206);
@@ -520,17 +744,23 @@ fn bodies_under(f: &Fake, key: &str) -> Vec<Value> {
         .collect()
 }
 
+fn fresh(f: &Fake) -> pogoro::Client {
+    pogoro::Client::builder(&f.url, "k")
+        .sleep(|_| {})
+        .gpu_enabled(false)
+        .build()
+        .unwrap()
+}
+
 #[test]
 fn a_retry_after_the_setup_job_finished_replays_the_stored_job() {
     let f = Fake::new();
     stored_gpu_job_with_finished_setup(&f);
     let job = f.client.submit(&gpu_spec().idempotency_key("k")).unwrap();
-    assert_eq!(job.id, "j2");
-    assert!(job.replayed);
+    assert_eq!((job.id.as_str(), job.replayed), ("j2", true));
     assert_eq!(job.setup_job, "j1");
     let gpu = bodies_under(&f, "k");
     assert_eq!(gpu.first(), gpu.last(), "the stored body was sent again");
-    // The new body (no `after`) was refused as reused first.
     assert!(gpu.iter().any(|b| b.get("after").is_none()));
     assert!(f.st().cancelled.is_empty(), "{:?}", f.st().cancelled);
 }
@@ -539,13 +769,11 @@ fn a_retry_after_the_setup_job_finished_replays_the_stored_job() {
 fn a_fresh_client_retry_after_the_setup_job_finished_replays_the_stored_job() {
     let f = Fake::new();
     stored_gpu_job_with_finished_setup(&f);
-    let c2 = pogoro::Client::builder(&f.url, "k")
-        .sleep(|_| {})
-        .gpu_enabled(false)
-        .build()
-        .unwrap();
-    let job = c2.submit(&gpu_spec().idempotency_key("k")).unwrap();
+    let made = f.st().posts.len();
+    let job = fresh(&f).submit(&gpu_spec().idempotency_key("k")).unwrap();
     assert_eq!((job.id.as_str(), job.replayed), ("j2", true));
+    // The lookup replayed the setup job: nothing new was made.
+    assert_eq!(f.st().posts.len(), made);
     assert!(f.st().cancelled.is_empty(), "{:?}", f.st().cancelled);
 }
 
@@ -553,8 +781,7 @@ fn a_fresh_client_retry_after_the_setup_job_finished_replays_the_stored_job() {
 fn run_many_retry_after_the_setup_job_finished_replays_the_stored_job() {
     let f = Fake::new();
     stored_gpu_job_with_finished_setup(&f);
-    let r = f
-        .client
+    let r = fresh(&f)
         .run_many(
             &[gpu_spec().idempotency_key("k")],
             RunManyOptions::default(),
@@ -565,15 +792,54 @@ fn run_many_retry_after_the_setup_job_finished_replays_the_stored_job() {
 }
 
 #[test]
-fn a_key_that_names_another_job_cancels_the_setup_job_the_lookup_made() {
-    // The key was used for another job, with no setup job: looking for the
-    // setup job makes one, which is cancelled, and the reuse error returned.
+fn redeliveries_of_items_that_shared_a_setup_job_replay_their_jobs() {
+    // Three items shared one setup job; it finished; each is delivered again
+    // in a new process.
+    for finished in [false, true] {
+        let f = Fake::new();
+        f.st().idem = true;
+        f.st().status.insert("j1".into(), "running".into());
+        let items: Vec<JobSpec> = (0..3)
+            .map(|i| {
+                JobSpec::shell(format!("python part.py {i}"))
+                    .gpu(Gpu::Small)
+                    .packages(["onnxruntime"])
+                    .source("part.py", "import cupy\nimport onnxruntime\n")
+                    .idempotency_key(format!("msg-{i}"))
+            })
+            .collect();
+        let first: Vec<String> = items
+            .iter()
+            .map(|s| f.client.submit(s).unwrap().id)
+            .collect();
+        if finished {
+            let mut s = f.st();
+            let setup = s.posts[0].clone();
+            for o in setup["outputs"].as_array().unwrap() {
+                s.artifacts
+                    .insert(o["artifact"].as_str().unwrap().to_string(), 206);
+            }
+            s.status.insert("j1".into(), "succeeded".into());
+        }
+        let c2 = fresh(&f);
+        for (s, id) in items.iter().zip(&first) {
+            let j = c2.submit(s).unwrap();
+            assert_eq!((&j.id, j.replayed), (id, true), "finished={finished}");
+        }
+        assert!(f.st().cancelled.is_empty());
+    }
+}
+
+#[test]
+fn a_key_that_names_another_job_returns_the_reuse_error() {
+    // The key was used for another job. The lookup for a setup job finds
+    // none stored (it makes one, left running: there is no way to look a
+    // key up without sending it) and the reuse error is returned.
     let f = Fake::new();
     f.st().idem = true;
     f.client
         .submit(&JobSpec::shell("echo other").idempotency_key("k"))
         .unwrap();
-    // The packages are installed already, so this call starts no setup job.
     {
         let probe = Fake::new();
         probe.client.submit(&gpu_spec()).unwrap();
@@ -589,10 +855,49 @@ fn a_key_that_names_another_job_cancels_the_setup_job_the_lookup_made() {
         .submit(&gpu_spec().idempotency_key("k"))
         .unwrap_err();
     assert!(e.idempotency_key_reused(), "{e}");
-    let s = f.st();
-    let made: Vec<&Value> = s.posts.iter().skip(1).collect();
-    assert_eq!(made.len(), 1, "only the setup lookup made a job");
-    assert_eq!(s.cancelled, ["j2"]);
+    assert!(f.st().cancelled.is_empty());
+    assert_eq!(f.setup_keys().len(), 1);
+}
+
+#[test]
+fn a_redelivery_after_a_cpu_fallback_makes_no_setup_job() {
+    // The GPU job was refused and went to CPUs; its packages got installed
+    // since. The redelivery replays the CPU job and sends no setup job.
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.idem = true;
+        s.gpu = true;
+        s.refuse = Some(Box::new(|b| {
+            b.get("class").map(|_| {
+                (
+                    403,
+                    json!({"code": "identity_required", "message": "GPU classes need a verified account"}),
+                )
+            })
+        }));
+    }
+    let spec = JobSpec::shell("python v.py")
+        .gpu_enabled(true)
+        .packages(["onnxruntime"])
+        .source("v.py", "import onnxruntime\n")
+        .idempotency_key("k");
+    let first = f.client.submit(&spec).unwrap();
+    assert!(!first.fallback.is_empty());
+    {
+        let mut s = f.st();
+        s.refuse = None;
+        let setup = s.posts[0].clone();
+        for o in setup["outputs"].as_array().unwrap() {
+            s.artifacts
+                .insert(o["artifact"].as_str().unwrap().to_string(), 206);
+        }
+    }
+    let before = f.setup_keys().len();
+    let again = fresh(&f).submit(&spec).unwrap();
+    assert_eq!((again.id, again.replayed), (first.id, true));
+    assert_eq!(f.setup_keys().len(), before, "no setup job sent");
+    assert!(f.st().cancelled.is_empty());
 }
 
 #[test]
@@ -622,21 +927,233 @@ fn a_reused_key_on_the_auto_path_finds_the_stored_gpu_job() {
     {
         let mut s = f.st();
         let setup = s.posts[0].clone();
-        s.stored.insert(
-            "k:setup".into(),
-            (
-                setup.clone(),
-                201,
-                json!({"id": "j1", "status": "queued", "image": "i"}),
-            ),
-        );
         for o in setup["outputs"].as_array().unwrap() {
             s.artifacts
                 .insert(o["artifact"].as_str().unwrap().to_string(), 206);
         }
     }
-    let job = f.client.submit(&spec()).unwrap();
+    let job = fresh(&f).submit(&spec()).unwrap();
     assert_eq!((job.id.as_str(), job.replayed), ("j2", true));
     assert!(job.fallback.is_empty());
     assert!(f.st().cancelled.is_empty(), "{:?}", f.st().cancelled);
+}
+
+// -- ported from the Node SDK's review --------------------------------------------
+
+#[test]
+fn an_empty_or_odd_2xx_submit_answer_is_asked_again_with_the_same_key() {
+    for odd in [Value::Null, json!("ok"), json!([]), json!({})] {
+        let f = Fake::new();
+        f.st()
+            .script
+            .push_back(Step::Answer(201, odd.clone(), vec![]));
+        let job = f
+            .client
+            .submit(&JobSpec::shell("true").idempotency_key("k"))
+            .unwrap_or_else(|e| panic!("{odd}: {e}"));
+        assert_eq!(job.id, "j2", "{odd}");
+        let keys: Vec<_> = f.submits().into_iter().map(|s| s.key).collect();
+        assert_eq!(
+            keys,
+            [Some("k".to_string()), Some("k".to_string())],
+            "{odd}"
+        );
+    }
+    // Past the retries it is a decode error, and nothing is cancelled.
+    let f = Fake::new();
+    for _ in 0..4 {
+        f.st()
+            .script
+            .push_back(Step::Answer(201, Value::Null, vec![]));
+    }
+    let e = f.client.submit(&JobSpec::shell("true")).unwrap_err();
+    assert_eq!(e.code, "decode");
+    assert!(f.st().cancelled.is_empty());
+}
+
+/// A coordinator whose job reads always answer `running`, whose log reads
+/// always give the same chunk (it ignores `after_seq`), and whose first
+/// `cancel_failures` cancels answer 503.
+fn stuck_server(
+    cancel_failures: usize,
+    hang_reads: bool,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l2 = log.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            let log = l2.clone();
+            std::thread::spawn(move || {
+                let path = read_request(&c);
+                let cancels = {
+                    let mut g = log.lock().unwrap();
+                    g.push(path.clone());
+                    g.iter().filter(|p| p.ends_with("/cancel")).count()
+                };
+                if path.ends_with("/cancel") {
+                    if cancels <= cancel_failures {
+                        let _ = write!(
+                            c,
+                            "HTTP/1.1 503 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    } else {
+                        json_answer(&mut c, json!({}));
+                    }
+                } else if path.contains("/logs") {
+                    json_answer(
+                        &mut c,
+                        json!({"chunks": [{"seq": 1, "text": "x\n"}], "next_seq": 1}),
+                    );
+                } else if hang_reads {
+                    std::thread::sleep(Duration::from_secs(10));
+                } else {
+                    json_answer(
+                        &mut c,
+                        json!({"id": "j1", "status": "running", "image": "i"}),
+                    );
+                }
+            });
+        }
+    });
+    (url, log)
+}
+
+#[test]
+fn a_failed_cancel_of_a_main_job_is_tried_again() {
+    let (url, log) = stuck_server(1, false);
+    let c = pogoro::Client::builder(&url, "k")
+        .sleep(|_| {})
+        .build()
+        .unwrap();
+    let e = c
+        .follow(
+            "j1",
+            pogoro::InvokeOptions {
+                timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(e.code, "wait_timeout");
+    let cancels = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.ends_with("/cancel"))
+        .count();
+    assert_eq!(cancels, 2, "the 503 was tried again");
+}
+
+#[test]
+fn follow_ends_at_its_deadline_when_the_logs_never_move_on() {
+    let (url, log) = stuck_server(0, false);
+    let c = pogoro::Client::builder(&url, "k").build().unwrap();
+    let t = Instant::now();
+    let r = c.follow(
+        "j1",
+        pogoro::InvokeOptions {
+            timeout: Duration::from_secs(1),
+            ..Default::default()
+        },
+    );
+    assert_eq!(r.unwrap_err().code, "wait_timeout");
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    let reads = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.contains("/logs"))
+        .count();
+    assert!(reads < 20, "{reads} log reads");
+}
+
+#[test]
+fn each_read_of_a_wait_is_cut_short_at_its_deadline() {
+    // Job reads hang; the client's own timeout is 30 s, the wait's 1 s.
+    let (url, _) = stuck_server(0, true);
+    let c = pogoro::Client::builder(&url, "k").build().unwrap();
+    let t = Instant::now();
+    let e = c
+        .wait(
+            "j1",
+            pogoro::WaitOptions {
+                timeout: Duration::from_secs(1),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(e.code, "wait_timeout");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    let t = Instant::now();
+    let e = c
+        .follow(
+            "j1",
+            pogoro::InvokeOptions {
+                timeout: Duration::from_secs(1),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(e.code, "wait_timeout");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}
+
+#[test]
+fn run_many_never_cancels_a_replayed_job() {
+    // The item's job was made by an earlier delivery: its wait running out
+    // and the batch's cost limit leave it alone.
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.script.push_back(Step::Answer(
+            201,
+            json!({"id": "j5", "status": "queued", "image": "i"}),
+            vec![("Idempotent-Replayed", "true")],
+        ));
+        s.status.insert("j5".into(), "running".into());
+    }
+    let e = f
+        .client
+        .run_many(
+            &[JobSpec::shell("true").idempotency_key("m")],
+            RunManyOptions {
+                timeout: Duration::from_millis(1),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(e.code, "wait_timeout");
+    assert!(f.st().cancelled.is_empty(), "{:?}", f.st().cancelled);
+    let f = Fake::new();
+    {
+        let mut s = f.st();
+        s.script.push_back(Step::Answer(
+            201,
+            json!({"id": "j5", "status": "queued", "image": "i"}),
+            vec![("Idempotent-Replayed", "true")],
+        ));
+        s.status.insert("j5".into(), "running".into());
+        s.status.insert("j2".into(), "succeeded".into());
+    }
+    f.st().costs.insert("j2".into(), 10);
+    let _ = f.client.run_many(
+        &[
+            JobSpec::shell("true").idempotency_key("m"),
+            JobSpec::shell("echo 2"),
+        ],
+        RunManyOptions {
+            parallel: 2,
+            max_cost_usd: Some(0.0),
+            timeout: Duration::from_millis(300),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !f.st().cancelled.iter().any(|c| c == "j5"),
+        "{:?}",
+        f.st().cancelled
+    );
 }

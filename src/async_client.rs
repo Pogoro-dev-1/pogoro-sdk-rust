@@ -29,6 +29,8 @@ use crate::shared::{
 pub(crate) struct AsyncHttp {
     /// The coordinator: a total timeout, no redirects.
     http: reqwest::Client,
+    /// That timeout, which a request can only shorten.
+    api_timeout: Duration,
     /// Presigned GETs: an idle (read) timeout, no total one.
     download: reqwest::Client,
     /// Presigned PUTs: each request's own limit. (reqwest's read timeout
@@ -41,7 +43,13 @@ pub(crate) struct AsyncHttp {
 impl AsyncHttp {
     fn build(&self, req: Request) -> reqwest::RequestBuilder {
         let mut b = match req.kind {
-            Kind::Api => self.http.request(req.method, &req.url),
+            Kind::Api => match req.timeout {
+                Some(t) => self
+                    .http
+                    .request(req.method, &req.url)
+                    .timeout(t.min(self.api_timeout)),
+                None => self.http.request(req.method, &req.url),
+            },
             Kind::Download => self.download.request(req.method, &req.url),
             Kind::Upload(d) => self.upload.request(req.method, &req.url).timeout(d),
         };
@@ -216,6 +224,7 @@ impl ClientBuilder {
         let sleep = self.sleep.clone();
         let core = self.core(AsyncHttp {
             http,
+            api_timeout: self.timeout,
             download,
             upload,
             sleep,

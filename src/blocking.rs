@@ -63,10 +63,10 @@ impl BlockingHttp {
     /// then for each read of the body).
     fn build(&self, req: Request) -> reqwest::blocking::RequestBuilder {
         let mut b = match req.kind {
-            Kind::Api => self
-                .http
-                .request(req.method, &req.url)
-                .timeout(self.api_timeout),
+            Kind::Api => self.http.request(req.method, &req.url).timeout(
+                req.timeout
+                    .map_or(self.api_timeout, |t| t.min(self.api_timeout)),
+            ),
             // The transfer client's own timeout bounds each wait (for the
             // answer, then for each read of the body): an idle timeout. A
             // per-request timeout would bound the whole download.

@@ -105,6 +105,7 @@ pub use runtimes::{
     accel_env, accel_shim, mark_parts, reads_parts, runtime, Gpu, JobSpec, Runtime, ACCEL_DIR,
     GPU_CLASSES, RUNTIMES,
 };
+pub use shared::{SETUP_FAILED, SETUP_KEY_PREFIX};
 pub use transfer::{InputsMode, Transfer, TransferOptions, Upload};
 
 // The README's examples compile as doctests (`cargo test --doc --all-features`).

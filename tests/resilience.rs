@@ -1,6 +1,6 @@
 //! Waits that outlast passing errors, bounded retry waits, redirects, setup
-//! jobs shared and cancelled, and files streamed to disk, against the
-//! scripted fake coordinator on loopback.
+//! jobs shared (and never cancelled), and files streamed to disk, against
+//! the scripted fake coordinator on loopback.
 
 #![cfg(feature = "blocking")]
 
@@ -236,21 +236,49 @@ fn is_setup(body: &Value) -> bool {
 }
 
 #[test]
-fn the_setup_job_key_is_the_submit_key_plus_setup() {
-    let f = Fake::new();
-    f.client
-        .submit(&gpu_spec(0).idempotency_key("order-1"))
-        .unwrap();
-    let keys: Vec<_> = f.submits().into_iter().map(|s| s.key.unwrap()).collect();
-    assert_eq!(keys, ["order-1:setup", "order-1"]);
+fn the_setup_key_comes_from_the_packages_not_the_submit_key() {
+    // Every client, item and key with the same packages sends one setup key.
     let long = "k".repeat(128);
+    let mut seen = vec![];
+    for key in [Some("order-1"), Some(long.as_str()), None] {
+        let f = Fake::new();
+        let spec = match key {
+            Some(k) => gpu_spec(0).idempotency_key(k),
+            None => gpu_spec(0),
+        };
+        f.client.submit(&spec).unwrap();
+        let subs = f.submits();
+        let setup = subs[0].key.clone().unwrap();
+        assert!(setup.starts_with("pgr-setup:"), "{setup}");
+        assert_eq!(setup.len(), "pgr-setup:".len() + 64);
+        assert!(pogoro::check_idempotency_key(&setup).is_ok());
+        if let Some(k) = key {
+            assert_eq!(
+                subs[1].key.as_deref(),
+                Some(k),
+                "a 128-character key is sent as it is"
+            );
+        }
+        seen.push(setup);
+    }
+    // Another item's command does not change the setup job.
     let f = Fake::new();
     f.client
-        .submit(&gpu_spec(0).idempotency_key(&long))
+        .run_many(&[gpu_spec(1), gpu_spec(2)], RunManyOptions::default())
         .unwrap();
-    let k = f.submits()[0].key.clone().unwrap();
-    assert!(k.len() <= 128 && k.ends_with(":setup"), "{k}");
-    assert!(pogoro::check_idempotency_key(&k).is_ok());
+    seen.extend(f.setup_keys());
+    assert!(seen.iter().all(|k| *k == seen[0]), "{seen:?}");
+    // Other packages are another setup job.
+    let f = Fake::new();
+    f.client
+        .submit(
+            &JobSpec::shell("python v.py")
+                .gpu(Gpu::Small)
+                .packages(["onnxruntime", "requests"])
+                .source("v.py", "import cupy\nimport onnxruntime\n"),
+        )
+        .unwrap();
+    assert_ne!(f.setup_keys()[0], seen[0]);
 }
 
 #[test]
@@ -280,7 +308,7 @@ fn items_of_a_batch_share_one_setup_job() {
 }
 
 #[test]
-fn a_failed_gpu_submit_cancels_the_setup_job_it_started() {
+fn a_failed_gpu_submit_leaves_its_setup_job_running() {
     let f = Fake::new();
     {
         let mut s = f.st();
@@ -294,7 +322,7 @@ fn a_failed_gpu_submit_cancels_the_setup_job_it_started() {
     }
     let e = f.client.submit(&gpu_spec(0)).unwrap_err();
     assert_eq!(e.code, "invalid_request");
-    assert_eq!(f.st().cancelled, ["j1"]);
+    assert!(f.st().cancelled.is_empty());
 }
 
 #[test]
@@ -426,10 +454,11 @@ async fn async_files_are_hashed_read_and_written_off_the_runtime() {
 }
 
 #[test]
-fn a_retried_item_keeps_its_setup_job_and_so_its_body() {
-    // The first GPU submit fails past its retries; while the item waits, the
-    // setup job finishes and its packages become ready. The retry must still
-    // send the same body (with `after`), or the key would be "reused".
+fn a_retried_item_finds_its_stored_job_after_the_setup_job_finished() {
+    // The first GPU submit is stored but its answers are lost; while the
+    // item waits to try again, the setup job finishes and its packages
+    // become ready. The retry's body (no `after`) is "reused", so the body
+    // that waits on the setup job is sent, which replays the stored job.
     let (url, st) = common::start();
     let s2 = st.clone();
     let client = pogoro::Client::builder(&url, "k")
@@ -452,12 +481,10 @@ fn a_retried_item_keeps_its_setup_job_and_so_its_body() {
         .unwrap();
     {
         let mut s = st.lock().unwrap();
-        s.script.push_back(Step::Answer(
-            201,
-            json!({"id": "j1", "status": "queued", "image": "i"}),
-            vec![],
-        ));
-        for _ in 0..4 {
+        s.idem = true;
+        s.script.push_back(queued("j1", false));
+        s.script.push_back(Step::Lost);
+        for _ in 0..3 {
             s.script.push_back(unavailable());
         }
     }
@@ -468,6 +495,7 @@ fn a_retried_item_keeps_its_setup_job_and_so_its_body() {
         )
         .unwrap();
     assert!(results[0].ok());
+    assert_eq!(results[0].job.id, "j2");
     let s = st.lock().unwrap();
     let gpu: Vec<&Value> = s
         .seen
@@ -477,12 +505,9 @@ fn a_retried_item_keeps_its_setup_job_and_so_its_body() {
         })
         .map(|x| &x.body)
         .collect();
-    assert_eq!(gpu.len(), 5);
-    assert!(
-        gpu.iter().all(|b| **b == *gpu[0]),
-        "every try sends the same body"
-    );
     assert_eq!(gpu[0]["after"], json!(["j1"]));
+    assert_eq!(gpu.last().unwrap()["after"], json!(["j1"]));
+    assert!(gpu.iter().any(|b| b.get("after").is_none()));
     assert!(s.cancelled.is_empty());
 }
 
@@ -499,8 +524,7 @@ fn queued(id: &str, replayed: bool) -> Step {
 
 #[test]
 fn a_replayed_setup_job_that_was_cancelled_is_not_waited_on() {
-    // An earlier call with this key gave up and cancelled its setup job: the
-    // replay of `k:setup` names a dead job, so `k:setup:2` makes a new one.
+    // The setup key replays a job someone cancelled: `:2` makes a new one.
     let f = Fake::new();
     {
         let mut s = f.st();
@@ -509,14 +533,16 @@ fn a_replayed_setup_job_that_was_cancelled_is_not_waited_on() {
     }
     let job = f.client.submit(&gpu_spec(0).idempotency_key("k")).unwrap();
     let keys: Vec<_> = f.submits().into_iter().map(|s| s.key.unwrap()).collect();
-    assert_eq!(keys, ["k:setup", "k:setup:2", "k"]);
+    assert_eq!(keys[1], format!("{}:2", keys[0]));
+    assert_eq!(keys[2], "k");
     assert_eq!(job.setup_job, "j2");
     assert_eq!(f.posts().last().unwrap()["after"], json!(["j2"]));
 }
 
 #[test]
-fn an_ambiguous_gpu_submit_failure_keeps_the_setup_job() {
-    // The GPU job may be stored (its answers lost), so its setup job stays.
+fn no_gpu_submit_failure_cancels_the_setup_job() {
+    // Lost answers (the GPU job may be stored) or a refusal: either way the
+    // setup job is left running.
     let f = Fake::new();
     {
         let mut s = f.st();
@@ -528,7 +554,6 @@ fn an_ambiguous_gpu_submit_failure_keeps_the_setup_job() {
     let e = f.client.submit(&gpu_spec(0)).unwrap_err();
     assert_eq!(e.status, 503);
     assert!(f.st().cancelled.is_empty());
-    // A refusal (402) is definite: nothing was stored, so it is cancelled.
     let f = Fake::new();
     {
         let mut s = f.st();
@@ -537,23 +562,27 @@ fn an_ambiguous_gpu_submit_failure_keeps_the_setup_job() {
             .push_back(err(402, "payment_required", "add credit"));
     }
     f.client.submit(&gpu_spec(0)).unwrap_err();
-    assert_eq!(f.st().cancelled, ["j1"]);
+    assert!(f.st().cancelled.is_empty());
 }
 
 #[test]
-fn a_setup_job_whose_first_answer_was_lost_counts_as_ours() {
-    // The setup submit's answer is lost; the retry replays it. That replay is
-    // this client's own job, so a definite refusal later cancels it.
+fn a_setup_submit_whose_answer_was_lost_is_sent_again_with_its_key() {
+    // The setup submit's answer is lost; the retry, same key and body,
+    // replays it, and the GPU job waits on it.
     let f = Fake::new();
     {
         let mut s = f.st();
         s.script.push_back(Step::Drop);
         s.script.push_back(queued("j1", true));
-        s.script
-            .push_back(err(400, "invalid_request", "bad env name"));
+        s.status.insert("j1".into(), "running".into());
     }
-    f.client.submit(&gpu_spec(0)).unwrap_err();
-    assert_eq!(f.st().cancelled, ["j1"]);
+    let job = f.client.submit(&gpu_spec(0)).unwrap();
+    let subs = f.submits();
+    assert_eq!(subs[0].key, subs[1].key);
+    assert_eq!(subs[0].body, subs[1].body);
+    assert_eq!(job.setup_job, "j1");
+    assert_eq!(subs[2].body["after"], json!(["j1"]));
+    assert!(f.st().cancelled.is_empty());
 }
 
 #[test]

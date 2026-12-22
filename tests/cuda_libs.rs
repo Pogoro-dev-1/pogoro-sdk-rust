@@ -611,9 +611,10 @@ fn a_refused_gpu_does_not_fall_back_to_a_crash() {
         .unwrap_err();
     assert_eq!(e.code, GPU_REQUIRED);
     assert!(e.message.contains("refused"), "{}", e.message);
-    // The setup job (TensorRT for the GPU job) is cancelled; no CPU job is sent.
+    // The setup job (TensorRT for the GPU job) is left running (setup jobs
+    // are never cancelled); no CPU job is sent.
     assert_eq!(classes(&f), [Value::Null, json!("gpu.s")]);
-    assert_eq!(f.st().cancelled, ["j1"]);
+    assert!(f.st().cancelled.is_empty());
 }
 
 #[test]
@@ -741,16 +742,15 @@ fn gpu_enabled_with_packages_tries_the_gpu() {
     assert_eq!(p.len(), 2);
     assert_eq!(p[1]["class"], "gpu.s");
     assert_eq!((job.fallback.as_str(), job.setup_job.as_str()), ("", "j1"));
-    // Refused (a new client, so the setup job is its own and no job waits on
-    // it): the setup job is cancelled and the job runs on CPUs, installing
-    // its packages itself.
+    // Refused: the setup job is left running (its output is the package
+    // cache) and the job runs on CPUs, installing its packages itself.
     let f = Fake::new();
     f.st().gpu = true;
     refuse_gpu(&f);
     let job = f.client.submit(&spec).unwrap();
     let p = f.posts();
     assert_eq!(p.len(), 3);
-    assert_eq!(f.st().cancelled, ["j1"]);
+    assert!(f.st().cancelled.is_empty());
     assert!(line(&p[2]).contains("'cupy'"), "{}", line(&p[2]));
     assert!(p[2]["env"]["PGR_ACCEL_SHIM"].is_string());
     assert!(job.fallback.contains("refused"), "{}", job.fallback);

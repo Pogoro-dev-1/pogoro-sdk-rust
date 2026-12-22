@@ -516,21 +516,16 @@ pub fn check_idempotency_key(key: &str) -> Result<&str> {
     }
 }
 
-/// A job submit's own key: [`check_idempotency_key`], and not ending in
-/// `:setup` or `:setup:<n>`, the keys of setup jobs (see
-/// [`setup_idempotency_key`]), so a key of yours never names another job's
-/// setup job.
+/// A job submit's own key: [`check_idempotency_key`], and not starting
+/// with `pgr-setup:`, the prefix of setup jobs' keys, so a key of yours never
+/// names a setup job.
 pub(crate) fn check_job_key(key: &str) -> Result<&str> {
     let key = check_idempotency_key(key)?;
-    let reserved = key.ends_with(":setup")
-        || key
-            .rsplit_once(":setup:")
-            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    if reserved {
+    if key.starts_with(crate::shared::SETUP_KEY_PREFIX) {
         return Err(Error::new(
             0,
             "invalid_request",
-            "idempotency_key may not end in :setup or :setup:<n>: the SDK sends a GPU job's setup job with those",
+            "idempotency_key may not start with pgr-setup:, the prefix the SDK sends setup jobs with",
         ));
     }
     Ok(key)
@@ -545,12 +540,6 @@ pub(crate) fn derive_idempotency_key(key: &str, suffix: &str) -> String {
     } else {
         format!("{}{suffix}", hex(&Sha256::digest(key.as_bytes())))
     }
-}
-
-/// The key of a setup job (see [`crate::gpu_setup`]) sent for a GPU job
-/// submitted with `key`: `{key}:setup`, hashed down when too long.
-pub(crate) fn setup_idempotency_key(key: &str) -> String {
-    derive_idempotency_key(key, ":setup")
 }
 
 /// The key the CPU job was sent with, before 0.4.2, after a GPU submit with

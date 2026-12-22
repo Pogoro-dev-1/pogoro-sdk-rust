@@ -278,11 +278,19 @@ job.
   2-CPU time.
 - Calls on one client that need the same packages at the same time share
   one request for it; calls in other processes get a replay of the same job.
-- A setup job that failed, was cancelled or is gone is not waited on: the
-  next key (`pgr-setup:<sha256>:2`, then `:3`) is tried. When all three are
-  dead the submit fails with code `setup_failed` (`pogoro::SETUP_FAILED`),
-  `details.setup_job` naming the last one. A setup job's status that cannot
-  be read is returned as the error.
+- Calls waiting on that shared request get its error when it fails; a later
+  call asks again.
+- A setup job that failed, was cancelled or is gone is not waited on, nor
+  is one that succeeded but whose packages are no longer stored (deleted
+  since): the next key (`pgr-setup:<sha256>:2`, then `:3`) is tried. When
+  all three are dead the submit fails with code `setup_failed`
+  (`pogoro::SETUP_FAILED`), `details.setup_job` naming the last one. A setup
+  job's status, or a package file, that cannot be read is returned as the
+  error.
+- Whether the packages are stored is read from storage. Only a 404, or a 403
+  whose S3 code is `NoSuchKey`, means they are not; a read that fails for a
+  passing reason (no answer, 429, a 5xx) is tried again, then returned as
+  the error.
 - A retry with your own key after the setup job has finished sends a body
   without `after`, since the packages are ready. When that answers
   `idempotency_key_reused`, the client sends the setup job's key again to
@@ -290,8 +298,17 @@ job.
   on it, which replays the stored job. If no setup job existed under that
   key, that request makes one, which is left running, and the first error is
   returned.
-- Your own key may not start with `pgr-setup:`; such a submit fails with code
-  `invalid_request` before anything is sent.
+- The other way round, a retry that waits on a setup job (the packages were
+  deleted since the job was stored) and answers `idempotency_key_reused`
+  sends the body without `after`, which replays the stored job. Neither
+  resend can make a job under your key (a key with a record only replays or
+  is refused), and both are built from the call's own spec, so another job
+  under a used key gets `idempotency_key_reused`. Not recovered: a job
+  stored waiting on `:2` (its packages were deleted before), delivered
+  again to another client or process after `:2` finished.
+- Your own key may not start with `pgr-setup:` or end with `:cpu`; such a
+  submit fails with code `invalid_request` before anything is sent or
+  uploaded.
 - **Trust:** the artifacts are reused by name. Anyone who can write artifacts
   in that project (any API key of the account with the `artifacts` scope)
   could put other files under those names, and the next GPU job would unpack
@@ -593,10 +610,13 @@ println!("{}", job.replayed);   // true when this key had already made this job
   answers `idempotency_key_reused` (an earlier try with this key already went
   to CPUs), the CPU job is sent with the key, which replays it; if that is
   refused too, the first error is returned. (Before 0.4.2 the CPU job had the
-  key plus `:cpu`; `fallback_idempotency_key` is deprecated.)
+  key plus `:cpu`; `fallback_idempotency_key` is deprecated. The coordinator
+  answers a key it has no record of with the job stored under `<key>:cpu`,
+  so such a job is still replayed.)
 - A GPU job's setup job (see Libraries that need CUDA) has a key of its own,
   `pgr-setup:` and the SHA-256 of its body; keys starting `pgr-setup:` are
-  reserved.
+  reserved, and so are keys ending with `:cpu` (by the rule above, `a:cpu`
+  and `a` could name one job).
 - A submit whose 2xx answer names no job (empty, `null`, not an object, no
   `id`) is asked again with the same key, then fails with code `decode`.
 - In `run_many`, give each spec its own key (the same key on two specs is

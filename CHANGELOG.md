@@ -5,10 +5,12 @@
 ### Upgrading
 
 - The CPU fallback's key changed from `<key>:cpu` to the submit's own key.
-  Take a message handled on 0.4.1 or earlier whose GPU job fell back to
-  CPUs. If it is delivered again on 0.4.2, the new key names no job, so a
-  second CPU job can start. Drain such retries before upgrading, or give
-  them new keys.
+  A message handled on 0.4.1 or earlier whose GPU job fell back to CPUs
+  still gets that job when it is delivered again on 0.4.2: the coordinator
+  answers a key it has no record of with the job stored under `<key>:cpu`,
+  so the redelivery replays the old CPU job and no second one starts. (A
+  GPU job with packages still sends its setup job first, which is left to
+  run.)
 - **The SDK never cancels setup jobs.** A setup job's key comes from its
   package set (`pgr-setup:<sha256>`), so all calls with the same packages
   share one setup job within the idempotency window, and its output (the
@@ -16,12 +18,18 @@
   was sent leaves that setup job running; it may bill for up to about an
   hour of 2-CPU time.
 - A redelivery on 0.4.2 of a GPU job with packages that was submitted on
-  0.4.1 or earlier may answer `idempotency_key_reused` once: its stored body
-  waits on a setup job sent under the old key (random, or `<key>:setup`),
-  which the resend after a reused key cannot find, so the original error is
-  returned. Drain such retries before upgrading, or give them new keys.
-- Idempotency keys starting with `pgr-setup:` are now refused (code
-  `invalid_request`); the SDK sends setup jobs with them.
+  0.4.1 or earlier answers `idempotency_key_reused` every time, until the
+  key's record expires (24 hours): its stored body waits on a setup job sent
+  under a random key, which the resend after a reused key cannot find. The
+  first such redelivery also makes one setup job per package set, left
+  running, even when the packages are installed: the resend has to submit
+  the setup job's key to learn its id (the API has no lookup by key). Drain
+  such retries before upgrading, or give them new keys.
+- Idempotency keys starting with `pgr-setup:` or ending with `:cpu` are now
+  refused (code `invalid_request`), before anything is sent or uploaded. The
+  SDK sends setup jobs with the first; the coordinator answers a key it has
+  no record of with the job stored under `<key>:cpu`, so `a:cpu` and `a`
+  could name one job.
 
 ### Security
 
@@ -37,6 +45,9 @@
   in them that could be a URL or a signed parameter are taken out, and any
   other body (plain text, HTML) is dropped, keeping only the status: such a
   body can echo the signed URL.
+- Keys ending with `:cpu` are refused (see Upgrading). In a `run_many` with
+  keys `a:cpu` and `a`, the second item used to get the first item's job
+  back as a replay, and its own job never ran.
 - `#![forbid(unsafe_code)]`.
 - New `SECURITY.md`, which covers reporting, scope and the trust model.
   The README now says plainly what relayed transfer protects against. It
@@ -82,17 +93,41 @@
     the bytes sent. Calls, batch items, retries, redeliveries and processes
     with the same packages replay one setup job. They used to get a random
     key.
-  - A replayed setup job is read: one that failed, was cancelled or is gone
-    moves to `pgr-setup:<sha256>:2`, then `:3`; past that the submit fails
-    with `setup_failed`, naming the last one. A status that can't be read is
-    returned as the error.
-  - Calls on one client share one lookup of a setup job.
+  - A replayed or remembered setup job is read: one that failed, was
+    cancelled or is gone, or that succeeded but whose packages are no longer
+    stored (deleted since), moves to `pgr-setup:<sha256>:2`, then `:3`; past
+    that the submit fails with `setup_failed`, naming the last one. A status
+    or package read that can't be done is returned as the error, never taken
+    for a dead setup job.
+  - Calls on one client share one lookup of a setup job. When it fails, the
+    calls waiting on it get its error; a later call looks up again.
   - A retry with your own key after the setup job has finished sends a body
     without `after`. When that answers `idempotency_key_reused`, the client
     sends the setup job's key again to learn its id (the API has no lookup
     by key) and sends the body that waits on it, which replays the stored
     job. If no setup job existed, that request makes one, which is left
     running, and the first error is returned.
+  - The other way round: a retry that waits on a setup job, of a job stored
+    when the packages were installed (they were deleted since), answers
+    `idempotency_key_reused`; the body without `after` is sent, which
+    replays the stored job. A key with a record only replays or is refused,
+    so neither resend makes a job under your key, and each is built from the
+    call's own spec: another job under a used key gets
+    `idempotency_key_reused`, never the first job. One rare chain is not
+    recovered: the packages were deleted, the setup job moved to `:2`, a job
+    was stored waiting on that one, and it is delivered again, to another
+    client or process, after `:2` finished. That redelivery answers
+    `idempotency_key_reused` (the client that sent it remembers `:2`).
+- **Stored packages and files:** whether an artifact's file was written
+  (the packages of a GPU job, a `submit_files` input, a `run_binary`
+  program) is read from storage. Only a clear answer counts as not stored: a
+  404 for its URL or from storage, or a 403 whose S3 code is `NoSuchKey`; 416
+  is an empty file, which is stored. A read that fails for a passing reason
+  (no answer, 429, a 5xx) is tried again with a fresh URL, then returned as
+  the error, as is any other answer. It used to count as not stored, so a
+  redelivery could wait on a setup job its stored body did not name and get
+  `idempotency_key_reused`, and a file was uploaded again. A storage error
+  carries the S3 code in `details.storage_code`.
 - **Submits:** a 2xx that names no job (empty, `null`, not an object, no
   `id`) is a `decode` error, sent again with the same key.
 - **Waits:** each job and log read of a wait is cut short at the wait's

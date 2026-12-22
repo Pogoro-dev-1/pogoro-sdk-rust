@@ -1457,7 +1457,10 @@ impl<T: Transport> Core<T> {
                     let mut st = batch.lock();
                     st.spent += r.cost_micros();
                     if let Some(l) = batch.limit.filter(|l| st.spent > *l) {
-                        if st.stop.is_none() {
+                        // The cost limit stops the batch and is the error
+                        // returned, even after an item's error had stopped
+                        // it (as in the other SDKs); the first time only.
+                        if !st.cancel_live {
                             let mut e = Error::new(
                                 0,
                                 "budget_exceeded",
@@ -1472,9 +1475,6 @@ impl<T: Transport> Core<T> {
                             e.details.insert("limit_micros".into(), json!(l));
                             st.stop = Some(e);
                         }
-                        // Past the cost limit the running jobs are cancelled
-                        // even when an earlier error stopped the batch (that
-                        // error stays the one returned).
                         st.cancel_live = true;
                     }
                     st.results[i] = Some(Ok(r));

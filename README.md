@@ -313,9 +313,8 @@ let results = c.run_many(&specs, RunManyOptions { parallel: 10, max_cost_usd: So
 - `parallel`: how many jobs run at the same time (default 4), each on its own
   thread (with `AsyncClient`, concurrently in the calling task).
 - `max_cost_usd`: the most all of them may cost together. Past it nothing
-  more starts, the running jobs are cancelled (also after another error
-  stopped the batch; that error is then the one returned) and the error code
-  is `budget_exceeded`.
+  more starts, the running jobs are cancelled and the error code is
+  `budget_exceeded`, also when an item's error had stopped the batch first.
 - `job_max_cost_usd` caps each job; `timeout` is per job (default 1 hour).
 - `on_done(index, &result)`: called as each job ends.
 - `run_many_settled`: an error takes that item's place in the results instead
@@ -330,8 +329,9 @@ answer was empty or garbled. Neither fails the item nor cancels the others.
 An error that does not pass (an invalid spec, a 400, 403 or 404, a job that
 waited past `timeout`) fails that item: `run_many` then submits nothing
 more, lets the jobs already running finish, and returns that error
-(`run_many_settled` records it and carries on). Only `max_cost_usd` cancels
-the other jobs. A job answered as a replay (`Idempotent-Replayed`, made by an
+(`run_many_settled` records it and carries on), unless `max_cost_usd` is
+passed meanwhile: that cancels the running jobs and is the error returned.
+Only `max_cost_usd` cancels the other jobs. A job answered as a replay (`Idempotent-Replayed`, made by an
 earlier delivery) is never cancelled by `run_many`, not by its `timeout` nor
 by a cost limit. Its wait for a key's limit of jobs at once ends with the
 item's `timeout`.

@@ -42,6 +42,8 @@ pub struct Seen {
     pub key: Option<String>,
     pub range: Option<String>,
     pub body: Value,
+    /// The body's bytes as sent.
+    pub raw: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -92,8 +94,9 @@ pub struct St {
     /// is 422 `idempotency_key_reused`. Only made jobs (and scripted 2xx
     /// answers) are stored.
     pub idem: bool,
-    /// Key to the body, status and answer stored for it.
-    pub stored: HashMap<String, (Value, u16, Value)>,
+    /// Key to the body bytes (compared as the coordinator does: the exact
+    /// bytes), status and answer stored for it.
+    pub stored: HashMap<String, (Vec<u8>, u16, Value)>,
     /// Job id to the cost its reads give (`running_cost_micros`).
     pub costs: HashMap<String, i64>,
 }
@@ -208,6 +211,7 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
         key,
         range,
         body: body.clone(),
+        raw: raw_body.clone(),
     });
     let (code, out, headers): (u16, Value, Vec<(&str, &str)>) = match method.as_str() {
         "GET" | "PUT"
@@ -319,7 +323,7 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                     let out = json!({"id": format!("j{}", s.posts.len()), "status": "queued",
                                      "image": body["image"]});
                     if let (Some(k), true) = (key, s.idem) {
-                        s.stored.insert(k, (body.clone(), 201, out));
+                        s.stored.insert(k, (raw_body.clone(), 201, out));
                     }
                     return;
                 }
@@ -327,12 +331,12 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                     s.posts.push(body.clone());
                     // A scripted job is stored like a made one.
                     if let (Some(k), true, true) = (key, s.idem, (200..300).contains(&code)) {
-                        s.stored.insert(k, (body.clone(), code, out.clone()));
+                        s.stored.insert(k, (raw_body.clone(), code, out.clone()));
                     }
                     (code, out, h)
                 }
                 None => match stored {
-                    Some((b, code, out)) if b == body => {
+                    Some((b, code, out)) if b == raw_body => {
                         (code, out, vec![("Idempotent-Replayed", "true")])
                     }
                     Some(_) => (
@@ -349,7 +353,7 @@ fn serve(stream: TcpStream, st: &Mutex<St>, url: &str) {
                                 let out = json!({"id": format!("j{}", s.posts.len()),
                                                  "status": "queued", "image": body["image"]});
                                 if let (Some(k), true) = (key, s.idem) {
-                                    s.stored.insert(k, (body.clone(), 201, out.clone()));
+                                    s.stored.insert(k, (raw_body.clone(), 201, out.clone()));
                                 }
                                 (201, out, vec![])
                             }

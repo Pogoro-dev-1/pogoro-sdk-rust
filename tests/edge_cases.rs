@@ -1162,7 +1162,7 @@ fn run_many_never_cancels_a_replayed_job() {
 fn the_cost_limit_cancels_running_jobs_after_an_error_stopped_the_batch() {
     // One item is refused (400) and stops the batch; then another finishes
     // over the cost limit while a third still runs: the third is cancelled,
-    // and the first error is the one returned.
+    // and the cost limit is the error returned.
     let f = Fake::new();
     {
         let mut s = f.st();
@@ -1218,7 +1218,7 @@ fn the_cost_limit_cancels_running_jobs_after_an_error_stopped_the_batch() {
             },
         )
         .unwrap_err();
-    assert_eq!(e.code, "invalid_request", "{e}");
+    assert_eq!(e.code, "budget_exceeded", "{e}");
     // Cancelled by the cost limit, not by its own 5 s timeout.
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     let s = f.st();

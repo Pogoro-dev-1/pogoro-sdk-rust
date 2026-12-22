@@ -127,6 +127,31 @@ fn the_setup_key_matches_the_other_sdks() {
     f.client.submit(&spec).unwrap();
     assert_eq!(f.setup_keys(), [EXAMPLE_SETUP_KEY]);
     assert_eq!(f.posts()[0], ex["setup_job"]);
+    // The coordinator hashes the exact bytes of a keyed body: the setup job
+    // is sent as those canonical bytes (what Python's json.dumps(sort_keys=True,
+    // separators=(",", ":"), ensure_ascii=False) and JSON.stringify of a sorted
+    // value write), and they hash to its key.
+    let sent = f.submits()[0].raw.clone();
+    assert_eq!(sent, bytes);
+    let text = String::from_utf8(sent.clone()).unwrap();
+    assert!(text.starts_with("{\"arch\":"), "{text}");
+    let hex: String = sha2::Sha256::digest(&sent)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(format!("pgr-setup:{hex}"), EXAMPLE_SETUP_KEY);
+}
+
+#[test]
+fn canonical_bytes_leave_non_ascii_unescaped() {
+    // A package name or index URL with non-ASCII text is sent as UTF-8, not
+    // as \u escapes, as the other SDKs write it; control characters are
+    // escaped the same way they escape them.
+    let v = json!({"b": "é→", "a": "tab\tnl\nnul\u{1}"});
+    assert_eq!(
+        serde_json::to_string(&v).unwrap(),
+        "{\"a\":\"tab\\tnl\\nnul\\u0001\",\"b\":\"é→\"}"
+    );
 }
 
 #[test]

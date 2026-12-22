@@ -101,9 +101,9 @@
   retried like a keyed submit.
 - **`run_many`:** a job answered with `Idempotent-Replayed` (made by an
   earlier delivery) is never cancelled, not by the item's `timeout` nor by
-  a cost limit. Past `max_cost_usd` the running jobs are cancelled even when
-  an earlier error had already stopped the batch; that error is still the
-  one returned. The wait for a free slot (`concurrent_jobs`) ends with the
+  a cost limit. Past `max_cost_usd` the running jobs are cancelled and
+  `budget_exceeded` is returned, even when an item's error had already
+  stopped the batch. The wait for a free slot (`concurrent_jobs`) ends with the
   item's `timeout`.
 - **The CPU fallback** is sent with the submit's own key. A refused submit
   stores nothing, so the key is free.

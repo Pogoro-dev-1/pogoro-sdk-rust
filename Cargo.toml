@@ -58,7 +58,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"], optio
 # ephemeral only).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 ring = { version = "0.17", optional = true }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"], optional = true }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "time"] }

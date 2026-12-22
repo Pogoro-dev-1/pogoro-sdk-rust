@@ -11,7 +11,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{err, Fake};
+use common::{err, Fake, Step};
 use pogoro::{Gpu, JobSpec, RunManyOptions};
 use serde_json::{json, Map, Value};
 
@@ -420,7 +420,9 @@ fn a_cpu_fallback_redelivery_replays_before_any_setup_lookup() {
     f.st().idem = true;
     f.st().gpu = true;
     install_names(&f, names);
-    let old = json!({"id": "old-cpu", "status": "succeeded", "image": "i", "cpu": 2});
+    // An answer like the coordinator's: the job's class and CPUs.
+    let old = json!({"id": "old-cpu", "status": "succeeded", "image": "i", "cpu": 2,
+                     "class": "cpu.m"});
     f.st()
         .stored
         .insert("k:cpu".into(), (b"{}".to_vec(), 201, old.clone()));
@@ -442,6 +444,19 @@ fn a_cpu_fallback_redelivery_replays_before_any_setup_lookup() {
     assert_eq!(j.setup_job, "");
     assert!(!j.fallback.is_empty());
     assert_eq!(f.setup_keys().len(), 1);
+    // With no class, CPUs alone do not tell (a GPU job has them too): the
+    // job is left as the GPU submit gave it.
+    let f = Fake::with(|b| b.gpu_enabled(true));
+    f.st().idem = true;
+    f.st().gpu = true;
+    install_names(&f, names_for(&spec(), true));
+    let bare = json!({"id": "old-cpu", "status": "succeeded", "image": "i", "cpu": 2});
+    f.st()
+        .stored
+        .insert("k:cpu".into(), (b"{}".to_vec(), 201, bare));
+    let j = auto(&f).submit(&spec()).unwrap();
+    assert_eq!((j.id.as_str(), j.replayed), ("old-cpu", true));
+    assert_eq!(j.fallback, "");
 }
 
 #[test]
@@ -600,4 +615,60 @@ fn null_lists_and_fields_read_as_empty() {
     assert_eq!(page, pogoro::LogPage::default());
     let chunk: pogoro::LogChunk = serde_json::from_str(r#"{"seq":null,"text":null}"#).unwrap();
     assert_eq!((chunk.seq, chunk.text.as_str()), (0, ""));
+}
+
+#[test]
+fn a_replayed_plain_job_is_not_labelled_a_cpu_fallback() {
+    // Answers that carry the job's CPUs and class, as the coordinator's do.
+    let answer = |cpu: i64, class: &str| {
+        let mut a = json!({"id": "j1", "status": "queued", "image": "i", "cpu": cpu});
+        if !class.is_empty() {
+            a["class"] = json!(class);
+        }
+        Step::Answer(201, a, vec![])
+    };
+    let specs = [
+        (JobSpec::shell("echo hi"), 1, ""),
+        (JobSpec::shell("echo hi").cpu(2), 2, ""),
+        (JobSpec::shell("echo hi").job_class("cpu.m"), 2, "cpu.m"),
+    ];
+    // With GPUs enabled a plain job is an auto one, which this fake (no GPU
+    // prices) sends to CPUs with its own reason; never the replay's.
+    for gpu_enabled in [false, true] {
+        for (spec, cpu, class) in &specs {
+            // Submitted twice: the second is a replay.
+            let f = Fake::with(|b| b.gpu_enabled(gpu_enabled));
+            f.st().idem = true;
+            f.st().script.push_back(answer(*cpu, class));
+            let spec = spec.clone().idempotency_key("K");
+            let a = f.client.submit(&spec).unwrap();
+            let b = f.client.submit(&spec).unwrap();
+            assert!(b.replayed && b.id == a.id);
+            assert_eq!(b.fallback, a.fallback, "{class} {cpu}");
+            assert!(!b.fallback.contains("idempotency key"), "{}", b.fallback);
+            if !gpu_enabled {
+                assert_eq!(b.fallback, "");
+            }
+            // The first answer lost: the retry is a replay.
+            let f = Fake::with(|b| b.gpu_enabled(gpu_enabled));
+            f.st().idem = true;
+            f.st().script.push_back(Step::Lost);
+            let j = f.client.submit(&spec).unwrap();
+            assert!(j.replayed);
+            assert!(!j.fallback.contains("idempotency key"), "{}", j.fallback);
+            if !gpu_enabled {
+                assert_eq!(j.fallback, "", "lost: {class} {cpu}");
+            }
+        }
+    }
+    // A GPU job's replay keeps its setup job: its class starts with `gpu.`,
+    // a class this SDK does not list included.
+    let f = idem();
+    f.st().status.insert("j1".into(), "running".into());
+    let a = f.client.submit(&gpu_spec().idempotency_key("G")).unwrap();
+    f.st().stored.get_mut("G").unwrap().2["class"] = json!("gpu.xl");
+    let b = f.client.submit(&gpu_spec().idempotency_key("G")).unwrap();
+    assert_eq!((b.id.as_str(), b.replayed), (a.id.as_str(), true));
+    assert_eq!(b.setup_job, "j1");
+    assert_eq!(b.fallback, "");
 }

@@ -807,10 +807,10 @@ impl<T: Transport> Core<T> {
         })
     }
 
-    /// How long a call waits on another call's setup lookup: longer than
-    /// the lookup can take with this client's settings (each of its keys a
-    /// submit and a read, each with every retry, timed out, and its
-    /// longest backoff), and at least [`SETUP_WAIT`].
+    /// How long a call waits on another call's setup lookup: enough to
+    /// cover the setup submits' retries with this client's settings (each
+    /// key's submit and a read, each with every try timed out and the
+    /// longest backoff between them), and at least [`SETUP_WAIT`].
     fn setup_wait(&self) -> Duration {
         let tries = self.max_retries.saturating_add(1);
         let one = self
@@ -1176,7 +1176,10 @@ impl<T: Transport> Core<T> {
             .await
         {
             Err(e) if e.idempotency_key_reused() => self.resend_after_setup(&gpu, key, e).await,
-            other => other.map(cpu_replay),
+            // A plain (CPU) body goes through here too: only a GPU body's
+            // answer can be the old CPU fallback.
+            other if is_gpu(&gpu.body) => other.map(cpu_replay),
+            other => other,
         }
     }
 
@@ -1254,7 +1257,8 @@ impl<T: Transport> Core<T> {
             .await
         {
             Err(e) if gpu_refused(&e) || e.idempotency_key_reused() => e,
-            other => return other.map(cpu_replay),
+            other if is_gpu(&gpu.body) => return other.map(cpu_replay),
+            other => return other,
         };
         let reused = e.idempotency_key_reused();
         let cpu = match cpu_body() {
@@ -2508,11 +2512,12 @@ fn submit_body(spec: &JobSpec) -> Result<Map<String, Value>> {
 
 /// A GPU submit answered with a replay of a CPU job: the coordinator gives a
 /// key it has no record of the job stored under `<key>:cpu`, where 0.4.1 and
-/// earlier kept the CPU fallback. That job waits on no setup job. A CPU job
-/// is one the answer gives CPUs (or a class that is not a GPU's) for.
+/// earlier kept the CPU fallback. That job waits on no setup job. Only a
+/// class that names it tells: one not starting with `gpu.` (the server's
+/// classes can grow). A GPU job has CPUs too, so an answer with no class is
+/// left as it is.
 fn cpu_replay(mut job: Job) -> Job {
-    let gpu = GPU_CLASSES.contains(&job.job_class.as_str());
-    let cpu = !gpu && (job.cpu > 0 || !job.job_class.is_empty());
+    let cpu = !job.job_class.is_empty() && !job.job_class.starts_with("gpu.");
     if job.replayed && cpu {
         job.setup_job.clear();
         if job.fallback.is_empty() {

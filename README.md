@@ -278,9 +278,10 @@ job.
   2-CPU time.
 - Calls on one client that need the same packages at the same time share
   one request for it; calls in other processes get a replay of the same job.
-  A call waits on another's request for longer than that request can take
-  with the client's `timeout`, `max_retries` and `retry_max` (at least two
-  minutes), then sends its own.
+  A call waits on another's request long enough to cover the setup
+  submits' retries with the client's `timeout`, `max_retries` and
+  `retry_max` (15 minutes with the defaults, at least two), then sends its
+  own.
 - Calls waiting on that shared request get its error when it fails; a later
   call asks again.
 - A setup job that failed, was cancelled or is gone is not waited on, nor

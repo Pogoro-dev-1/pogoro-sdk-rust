@@ -8,9 +8,10 @@
   A message handled on 0.4.1 or earlier whose GPU job fell back to CPUs
   still gets that job when it is delivered again on 0.4.2: the coordinator
   answers a key it has no record of with the job stored under `<key>:cpu`,
-  so the redelivery replays the old CPU job and no second one starts. The
-  job returned has `fallback` set and no `setup_job`. (A GPU job with
-  packages still sends its setup job first, which is left to run.)
+  so the redelivery replays the old CPU job and no second one starts. When
+  the answer names a class that is not a GPU's, the job returned has
+  `fallback` set and no `setup_job`. (A GPU job with packages still sends
+  its setup job first, which is left to run.)
 - **The SDK never cancels setup jobs.** A setup job's key comes from its
   package set (`pgr-setup:<sha256>`), so all calls with the same packages
   share one setup job within the idempotency window, and its output (the
@@ -108,9 +109,10 @@
     for a dead setup job.
   - Calls on one client share one lookup of a setup job. When it fails, the
     calls waiting on it get its error; a later call looks up again. A call
-    waits on another's lookup for longer than the lookup can take with the
-    client's `timeout`, `max_retries` and `retry_max` (at least two
-    minutes, as before), then sends its own.
+    waits on another's lookup long enough to cover the setup submits'
+    retries with the client's `timeout`, `max_retries` and `retry_max` (15
+    minutes with the defaults; it was a fixed two minutes, now the least),
+    then sends its own.
   - A retry with your own key after the setup job has finished sends a body
     without `after`. When that answers `idempotency_key_reused`, the client
     sends the setup job's key again to learn its id (the API has no lookup

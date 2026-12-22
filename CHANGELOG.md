@@ -8,9 +8,9 @@
   A message handled on 0.4.1 or earlier whose GPU job fell back to CPUs
   still gets that job when it is delivered again on 0.4.2: the coordinator
   answers a key it has no record of with the job stored under `<key>:cpu`,
-  so the redelivery replays the old CPU job and no second one starts. (A
-  GPU job with packages still sends its setup job first, which is left to
-  run.)
+  so the redelivery replays the old CPU job and no second one starts. The
+  job returned has `fallback` set and no `setup_job`. (A GPU job with
+  packages still sends its setup job first, which is left to run.)
 - **The SDK never cancels setup jobs.** A setup job's key comes from its
   package set (`pgr-setup:<sha256>`), so all calls with the same packages
   share one setup job within the idempotency window, and its output (the
@@ -60,6 +60,13 @@
 
 ### Fixed
 
+- **`"chunks": null`:** the last page of a split job's merged logs has
+  `"chunks": null`, which failed to decode. `output()` returned a `decode`
+  error and lost the text read so far, and `logs()`, `LogStream` and
+  `logs_page` failed at the end. A null list or field now reads as empty:
+  `LogPage`'s `chunks`, `next_seq` and `status`, a `LogChunk`'s fields, the
+  `jobs` of `list()`, and a `Job`'s `status`, `command`, `image`, `class`
+  and numbers. (This was in 0.4.1 too.)
 - **`Retry-After`:**
   - The wait is capped at `retry_max`.
   - Negative, NaN, infinite and unparseable values are ignored.
@@ -100,7 +107,10 @@
     or package read that can't be done is returned as the error, never taken
     for a dead setup job.
   - Calls on one client share one lookup of a setup job. When it fails, the
-    calls waiting on it get its error; a later call looks up again.
+    calls waiting on it get its error; a later call looks up again. A call
+    waits on another's lookup for longer than the lookup can take with the
+    client's `timeout`, `max_retries` and `retry_max` (at least two
+    minutes, as before), then sends its own.
   - A retry with your own key after the setup job has finished sends a body
     without `after`. When that answers `idempotency_key_reused`, the client
     sends the setup job's key again to learn its id (the API has no lookup
@@ -110,7 +120,10 @@
   - The other way round: a retry that waits on a setup job, of a job stored
     when the packages were installed (they were deleted since), answers
     `idempotency_key_reused`; the body without `after` is sent, which
-    replays the stored job. A key with a record only replays or is refused,
+    replays the stored job. If that is refused too, the body is sent after
+    each setup job the lookup passed over because it succeeded but its
+    packages were deleted: a job stored waiting on it, whose result is kept.
+    A key with a record only replays or is refused,
     so neither resend makes a job under your key, and each is built from the
     call's own spec: another job under a used key gets
     `idempotency_key_reused`, never the first job. One rare chain is not
@@ -123,7 +136,8 @@
   program) is read from storage. Only a clear answer counts as not stored: a
   404 for its URL or from storage, or a 403 whose S3 code is `NoSuchKey`; 416
   is an empty file, which is stored. A read that fails for a passing reason
-  (no answer, 429, a 5xx) is tried again with a fresh URL, then returned as
+  (no answer, 429, a 5xx, the artifact URL's 500 included) is tried again
+  with a fresh URL, then returned as
   the error, as is any other answer. It used to count as not stored, so a
   redelivery could wait on a setup job its stored body did not name and get
   `idempotency_key_reused`, and a file was uploaded again. A storage error

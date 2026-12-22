@@ -278,6 +278,9 @@ job.
   2-CPU time.
 - Calls on one client that need the same packages at the same time share
   one request for it; calls in other processes get a replay of the same job.
+  A call waits on another's request for longer than that request can take
+  with the client's `timeout`, `max_retries` and `retry_max` (at least two
+  minutes), then sends its own.
 - Calls waiting on that shared request get its error when it fails; a later
   call asks again.
 - A setup job that failed, was cancelled or is gone is not waited on, nor
@@ -300,9 +303,11 @@ job.
   returned.
 - The other way round, a retry that waits on a setup job (the packages were
   deleted since the job was stored) and answers `idempotency_key_reused`
-  sends the body without `after`, which replays the stored job. Neither
-  resend can make a job under your key (a key with a record only replays or
-  is refused), and both are built from the call's own spec, so another job
+  sends the body without `after`, which replays the stored job; if that is
+  refused too, the body after each setup job passed over because its
+  packages were deleted (a job stored waiting on one). None of these
+  resends can make a job under your key (a key with a record only replays or
+  is refused), and all are built from the call's own spec, so another job
   under a used key gets `idempotency_key_reused`. Not recovered: a job
   stored waiting on `:2` (its packages were deleted before), delivered
   again to another client or process after `:2` finished.

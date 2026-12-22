@@ -271,9 +271,9 @@ job.
 
 - **The SDK never cancels setup jobs.** A setup job's key comes from its
   package set (`pgr-setup:<sha256>`, the SHA-256 of the setup job's body in
-  canonical JSON), so all calls with the same packages share one setup job
-  within the idempotency window (24 hours), and its output (the package
-  cache) is reused. A GPU submit that is refused after its setup job was
+  canonical JSON), so all calls with the same package list (in the same
+  order) share one setup job within the idempotency window (24 hours), and
+  its output (the package cache) is reused. A GPU submit that is refused after its setup job was
   sent leaves that setup job running; it may bill for up to about an hour of
   2-CPU time.
 - Calls on one client that need the same packages at the same time share

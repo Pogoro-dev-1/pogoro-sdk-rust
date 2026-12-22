@@ -1229,3 +1229,158 @@ fn the_cost_limit_cancels_running_jobs_after_an_error_stopped_the_batch() {
         s.cancelled
     );
 }
+
+#[test]
+fn a_failed_setup_lookup_during_the_resend_returns_its_own_error() {
+    // The resend after a reused key cannot learn the setup job (503s past
+    // the retries): that error is returned, not the permanent-looking reuse
+    // error, and a later try recovers the stored job.
+    let f = Fake::new();
+    stored_gpu_job_with_finished_setup(&f);
+    {
+        let mut s = f.st();
+        s.script.push_back(err(
+            422,
+            "idempotency_key_reused",
+            "this key was used with another body",
+        ));
+        for _ in 0..4 {
+            s.script.push_back(err(503, "unavailable", "deploying"));
+        }
+    }
+    let c = pogoro::Client::builder(&f.url, "k")
+        .max_retries(3)
+        .sleep(|_| {})
+        .gpu_enabled(false)
+        .build()
+        .unwrap();
+    let e = c.submit(&gpu_spec().idempotency_key("k")).unwrap_err();
+    assert_eq!(e.status, 503, "{e}");
+    {
+        let mut s = f.st();
+        s.script.push_back(err(
+            422,
+            "idempotency_key_reused",
+            "this key was used with another body",
+        ));
+        for _ in 0..4 {
+            s.script.push_back(err(503, "unavailable", "deploying"));
+        }
+    }
+    let r = c
+        .run_many(
+            &[gpu_spec().idempotency_key("k")],
+            RunManyOptions::default(),
+        )
+        .unwrap();
+    assert_eq!((r[0].job.id.as_str(), r[0].job.replayed), ("j2", true));
+    assert!(f.st().cancelled.is_empty());
+}
+
+#[test]
+fn a_job_stored_waiting_on_a_dead_setup_job_is_not_replaced() {
+    // K's job waits on setup job j1, which then failed; another call made
+    // `:2` (j3) and installed the packages. K's redelivery sends the body
+    // that waits on j3, which is not K's: the reuse error is returned and
+    // nothing is cancelled.
+    let f = Fake::new();
+    f.st().idem = true;
+    f.st().status.insert("j1".into(), "running".into());
+    let m = f.client.submit(&gpu_spec().idempotency_key("K")).unwrap();
+    assert_eq!(m.setup_job, "j1");
+    f.st().status.insert("j1".into(), "failed".into());
+    let other = fresh(&f)
+        .submit(
+            &JobSpec::shell("python other.py")
+                .gpu(Gpu::Small)
+                .packages(["onnxruntime"])
+                .source("other.py", "import cupy\nimport onnxruntime\n")
+                .idempotency_key("K2"),
+        )
+        .unwrap();
+    assert_eq!(other.setup_job, "j3", "the dead setup job moved to :2");
+    {
+        let mut s = f.st();
+        let setup = s.posts[0].clone();
+        for o in setup["outputs"].as_array().unwrap() {
+            s.artifacts
+                .insert(o["artifact"].as_str().unwrap().to_string(), 206);
+        }
+    }
+    let e = fresh(&f)
+        .submit(&gpu_spec().idempotency_key("K"))
+        .unwrap_err();
+    assert!(e.idempotency_key_reused(), "{e}");
+    assert!(f.st().cancelled.is_empty(), "{:?}", f.st().cancelled);
+}
+
+#[test]
+fn refused_deliveries_share_one_setup_job() {
+    // A GPU submit refused for credit (402) on six deliveries, then
+    // accepted: one setup job for all of them, never cancelled.
+    let f = Fake::new();
+    f.st().idem = true;
+    f.st().status.insert("j1".into(), "running".into());
+    let refusals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r2 = refusals.clone();
+    f.st().refuse = Some(Box::new(move |b| {
+        (b.get("class").is_some() && r2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 6).then(
+            || {
+                (
+                    402,
+                    json!({"code": "payment_required", "message": "add credit"}),
+                )
+            },
+        )
+    }));
+    for _ in 0..6 {
+        let e = fresh(&f)
+            .submit(&gpu_spec().idempotency_key("K-B"))
+            .unwrap_err();
+        assert_eq!(e.status, 402);
+    }
+    let job = fresh(&f)
+        .submit(&gpu_spec().idempotency_key("K-B"))
+        .unwrap();
+    assert_eq!(job.setup_job, "j1");
+    let keys = f.setup_keys();
+    assert_eq!(keys.len(), 7);
+    assert!(keys.iter().all(|k| *k == keys[0]), "{keys:?}");
+    let s = f.st();
+    let made_setups = s
+        .stored
+        .keys()
+        .filter(|k| k.starts_with("pgr-setup:"))
+        .count();
+    assert_eq!(made_setups, 1);
+    assert!(s.cancelled.is_empty());
+}
+
+#[test]
+fn a_changed_job_under_the_same_key_returns_the_reuse_error() {
+    let f = Fake::new();
+    f.st().idem = true;
+    f.st().status.insert("j1".into(), "running".into());
+    let first = f.client.submit(&gpu_spec().idempotency_key("K")).unwrap();
+    let changed = JobSpec::shell("python v.py --lr 2")
+        .gpu(Gpu::Small)
+        .packages(["onnxruntime"])
+        .source("v.py", "import cupy\nimport onnxruntime\n")
+        .idempotency_key("K");
+    let e = fresh(&f).submit(&changed).unwrap_err();
+    assert!(e.idempotency_key_reused(), "{e}");
+    assert_eq!(first.setup_job, "j1");
+    assert!(f.st().cancelled.is_empty());
+    assert_eq!(f.st().status["j1"], "running");
+}
+
+#[test]
+fn a_log_page_from_after_seq_0_keeps_its_first_chunk() {
+    let f = Fake::new();
+    f.st().logs.insert("j1".into(), "first line\n".into());
+    let r = f
+        .client
+        .follow("j1", pogoro::InvokeOptions::default())
+        .unwrap();
+    assert_eq!(r.output, "first line\n");
+}

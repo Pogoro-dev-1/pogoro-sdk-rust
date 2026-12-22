@@ -897,10 +897,13 @@ impl<T: Transport> Core<T> {
     /// setup key (then `:2`, `:3` past dead ones). None when there is none:
     /// a setup key that was not stored makes a new setup job, which is left
     /// to run (its output is the package cache).
-    async fn find_setup(&self, p: &Pkgs) -> Option<String> {
-        let (body, key) = setup_request(p).ok()?;
+    ///
+    /// A failed request (past its retries) is returned as the error: the
+    /// job may still be stored, so it is not taken for "none".
+    async fn find_setup(&self, p: &Pkgs) -> Result<Option<String>> {
+        let (body, key) = setup_request(p)?;
         if let Some(Slot::Ready(id)) = self.lock_setups().get(&key) {
-            return Some(id.clone());
+            return Ok(Some(id.clone()));
         }
         for n in 1..=SETUP_KEYS {
             let k = if n == 1 {
@@ -908,19 +911,23 @@ impl<T: Transport> Core<T> {
             } else {
                 format!("{key}:{n}")
             };
-            let j = self
+            let j = match self
                 .post_job(body.clone(), String::new(), &k, String::new())
                 .await
-                .ok()?;
+            {
+                Ok(j) => j,
+                Err(e) if e.idempotency_key_reused() => return Ok(None),
+                Err(e) => return Err(e),
+            };
             if !j.replayed {
                 event!(warn, setup_job = %j.id, "no setup job was stored for these packages; the one just made is left to run");
-                return None;
+                return Ok(None);
             }
-            if !self.setup_dead(&j.id, true, None).await.ok()? {
-                return Some(j.id);
+            if !self.setup_dead(&j.id, true, None).await? {
+                return Ok(Some(j.id));
             }
         }
-        None
+        Ok(None)
     }
 
     /// The body's `project_id`, else your account's default project.
@@ -1017,9 +1024,7 @@ impl<T: Transport> Core<T> {
             .post_job(gpu.body.clone(), gpu.setup.clone(), key, String::new())
             .await
         {
-            Err(e) if e.idempotency_key_reused() => {
-                self.resend_after_setup(&gpu, key).await.unwrap_or(Err(e))
-            }
+            Err(e) if e.idempotency_key_reused() => self.resend_after_setup(&gpu, key, e).await,
             other => other,
         }
     }
@@ -1029,22 +1034,27 @@ impl<T: Transport> Core<T> {
     /// setup job (`after`), which has finished since, so this body (without
     /// `after`) is not the stored one. The body that waits on the setup job
     /// ([`Core::find_setup`]) is sent: the stored job, when it matches.
-    /// None (so the first error is returned) when there is no setup job, or
-    /// that body is refused as reused too.
-    async fn resend_after_setup(&self, gpu: &Ready, key: &str) -> Option<Result<Job>> {
-        let p = gpu.pkgs.as_ref()?;
-        let id = self.find_setup(p).await?;
+    /// `reused` (the first error) is returned when there is no setup job, or
+    /// that body is refused as reused too; a request that fails on the way
+    /// returns its own error.
+    async fn resend_after_setup(&self, gpu: &Ready, key: &str, reused: Error) -> Result<Job> {
+        let Some(p) = gpu.pkgs.as_ref() else {
+            return Err(reused);
+        };
+        let Some(id) = self.find_setup(p).await? else {
+            return Err(reused);
+        };
         if id == gpu.setup {
-            return None;
+            return Err(reused);
         }
-        let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, Some(&id)).ok()?;
+        let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, Some(&id))?;
         match self.post_job(body, id.clone(), key, String::new()).await {
-            Err(again) if again.idempotency_key_reused() => None,
+            Err(again) if again.idempotency_key_reused() => Err(reused),
             other => {
                 if other.is_ok() {
                     event!(info, setup_job = %id, "the key names this job, stored waiting on its setup job");
                 }
-                Some(other)
+                other
             }
         }
     }
@@ -1097,7 +1107,7 @@ impl<T: Transport> Core<T> {
         match cpu {
             Err(again) if again.idempotency_key_reused() => {
                 if reused {
-                    self.resend_after_setup(&gpu, key).await.unwrap_or(Err(e))
+                    self.resend_after_setup(&gpu, key, e).await
                 } else {
                     Err(e)
                 }

@@ -1,6 +1,6 @@
 [package]
 name = "pogoro"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 # The oldest Rust a fresh build (newest compatible dependencies) works with:
 # icu_* 2.x, through reqwest's url, need 1.88. CI checks it.

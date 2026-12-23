@@ -1,6 +1,36 @@
 # Changelog
 
-## 0.4.2 (unreleased)
+## 0.4.3 (unreleased)
+
+### Security
+
+- The `relay` feature now uses x25519-dalek 3 and curve25519-dalek 5.1 or
+  later (was x25519-dalek 2 and curve25519-dalek 4), which fixes
+  RUSTSEC-2026-0620 at the source; CI's `cargo audit` no longer ignores it.
+  curve25519-dalek is a direct dependency of `relay` only to hold that
+  floor (x25519-dalek 3 alone allows 5.0). The relay's wire protocol is
+  unchanged: tests pin the X25519 public keys, DH outputs and Noise
+  handshake and frame bytes recorded on 0.4.2. The MSRV stays 1.88.
+
+### Fixed
+
+- A setup job that is `lost` or `preempted` is waited on, not passed over
+  for the next setup key: the coordinator queues those jobs again.
+- The resend after `idempotency_key_reused` also tries the body after each
+  setup job passed over because it failed, was cancelled or is gone, not
+  only one whose packages were deleted. A redelivery whose setup job failed
+  now returns its stored job (cancelled by the coordinator, with
+  `failure_reason` `dependency_failed`) instead of the error, as the Python
+  SDK 0.5.1 does. With the packages stored, the resend looks up each setup
+  key (`pgr-setup:<sha256>`, `:2`, `:3`) and sends the body after its job,
+  a dead one included, going on only past one that failed, was cancelled or
+  is gone (as before), so the lookup makes no more setup jobs than 0.4.2's.
+  Every resend is your call's own body with only `after` changed, to a key
+  that has a record, so it can only replay or be refused. At most 3 resends
+  when the body waits on a setup job; at most 3 setup submits and 4 resends
+  when it does not.
+
+## 0.4.2 (2026-12-21)
 
 ### Upgrading
 

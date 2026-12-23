@@ -301,10 +301,11 @@ job.
   `idempotency_key_reused`, the client sends each setup key again
   (`pgr-setup:<sha256>`, `:2`, `:3`) to learn its job's id (the API has no
   lookup by key) and sends the body that waits on it, a dead one included,
-  until one replays the stored job. It stops at a setup key that makes a
-  job (no earlier call waited on it; it is left running) and after a setup
-  job that is still queued or running: at most 3 setup submits and 4
-  resends, then the first error is returned.
+  until one replays the stored job. It goes on to the next key only past a
+  setup job that failed, was cancelled or is gone; it stops at a setup key
+  that makes a job (no earlier call waited on it; it is left running) and
+  after a setup job that is queued, running or succeeded: at most 3 setup
+  submits and 4 resends, then the first error is returned.
 - The other way round, a retry that waits on a setup job (the packages were
   deleted since the job was stored, or its setup job failed) and answers
   `idempotency_key_reused` sends the body without `after`, then the body
@@ -316,7 +317,10 @@ job.
   is refused), and all are your call's own body with only `after` changed,
   so another job under a used key gets `idempotency_key_reused`. Not
   recovered: a redelivery once all three setup keys' jobs are dead fails
-  with `setup_failed` before any resend.
+  with `setup_failed` before any resend; a job stored waiting on `:2` (its
+  packages were deleted before), delivered again to another client or
+  process after `:2` succeeded; and a job that an older SDK (which passed
+  over a lost or preempted setup job) stored waiting on the next key.
 - Your own key may not start with `pgr-setup:` or end with `:cpu`; such a
   submit fails with code `invalid_request` before anything is sent or
   uploaded.

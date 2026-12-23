@@ -377,24 +377,32 @@ fn a_redelivery_whose_setup_job_failed_returns_its_stored_job() {
 }
 
 #[test]
-fn a_job_stored_waiting_on_the_second_setup_key_is_found_on_a_fresh_client() {
-    // j1 succeeded but its packages went, so K's job waits on `:2` (j3).
-    // j3 stored them. A redelivery to another process sends the body
-    // without `after` (refused), then the one after j1 (refused; j1 ended,
-    // so on to `:2`), then the one after j3, which replays K's job.
-    let f = idem();
-    f.client.submit(&gpu_spec().idempotency_key("k1")).unwrap();
-    let a = fresh(&f).submit(&gpu_spec().idempotency_key("K")).unwrap();
-    assert_eq!(a.setup_job, "j3");
-    install(&f);
-    let made = f.posts().len();
-    let again = fresh(&f).submit(&gpu_spec().idempotency_key("K")).unwrap();
-    assert_eq!(
-        (again.id.as_str(), again.replayed, again.setup_job.as_str()),
-        (a.id.as_str(), true, "j3")
-    );
-    assert_eq!(f.posts().len(), made, "nothing made");
-    assert!(f.st().cancelled.is_empty());
+fn the_resend_never_walks_past_a_succeeded_setup_job() {
+    // K names A's job, which waits on j1; j1 succeeded and stored the
+    // packages. Another job under K sends its body without `after`, then
+    // after j1 (both refused), and stops there: `:2` has no record, so
+    // submitting it would make a setup job and use up the key.
+    for same_client in [true, false] {
+        let f = idem();
+        let a = f.client.submit(&gpu_spec().idempotency_key("K")).unwrap();
+        assert_eq!(a.setup_job, "j1");
+        install(&f);
+        let made = f.posts().len();
+        let c = if same_client {
+            f.client.clone()
+        } else {
+            fresh(&f)
+        };
+        let e = c.submit(&other_spec().idempotency_key("K")).unwrap_err();
+        assert!(e.idempotency_key_reused(), "{same_client}: {e:?}");
+        assert_eq!(f.posts().len(), made, "{same_client}: nothing made");
+        let keys = f.setup_keys();
+        assert!(
+            keys.iter().all(|k| !k.ends_with(":2")),
+            "{same_client}: {keys:?}"
+        );
+        assert!(f.st().cancelled.is_empty());
+    }
 }
 
 #[test]

@@ -1191,11 +1191,12 @@ impl<T: Transport> Core<T> {
     /// one each setup key replays, `pgr-setup:<sha256>`, `:2`, `:3`, a dead
     /// one included (the earlier call may have sent its job before it
     /// ended). The API has no lookup by key, so finding each one submits
-    /// the setup job's own body under its key. The walk ends at a key that
+    /// the setup job's own body under its key. The walk goes on only past a
+    /// setup job that failed, was cancelled or is gone: it ends at a key that
     /// makes a job (no earlier call can have waited on it; it is left to
-    /// run, its output is the package cache), and after a setup job that is
-    /// queued or running (lost and preempted included): no SDK sends `:n+1`
-    /// while `:n` is.
+    /// run, its output is the package cache), and after one that is queued,
+    /// running (lost and preempted included) or succeeded, as 0.4.2 did, so
+    /// a lookup never submits `:n+1` past a live `:n`.
     ///
     /// At most [`SETUP_KEYS`] setup POSTs, as many status reads, and one
     /// POST under `key` per distinct setup job found (so at most
@@ -1239,12 +1240,15 @@ impl<T: Transport> Core<T> {
                 }
                 tried.push(j.id.clone());
             }
-            let ended = match self.get(&j.id).await {
-                Ok(now) => now.succeeded() || setup_ended(&now),
+            // Only past a dead one: walking past one that succeeded would
+            // submit the next setup key, which makes a setup job when it has
+            // no record, and uses up a key a later call may need.
+            let dead = match self.get(&j.id).await {
+                Ok(now) => setup_ended(&now),
                 Err(e) if e.status == 404 => true,
                 Err(e) => return Err(e),
             };
-            if !ended {
+            if !dead {
                 return Ok(None);
             }
         }

@@ -30,7 +30,7 @@
   when the body waits on a setup job; at most 3 setup submits and 4 resends
   when it does not.
 
-## 0.4.2 (2026-12-21)
+## 0.4.2 (2026-12-22)
 
 ### Upgrading
 

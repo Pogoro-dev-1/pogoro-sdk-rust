@@ -32,8 +32,9 @@
 //! - `relay`: relayed transfer of job inputs ([`Transfer::Relay`] and
 //!   [`Transfer::Auto`] in [`Client::submit_files`]): files stream to the host
 //!   through a Pogoro relay, end-to-end encrypted, with no store round trip.
-//!   Adds rustls, ring (both already used by the `rustls` feature) and
-//!   x25519-dalek.
+//!   Adds rustls, ring (both already used by the `rustls` feature),
+//!   x25519-dalek and curve25519-dalek (held at 5.1 or later for
+//!   RUSTSEC-2026-0620).
 //! - `tracing`: spans (`pogoro.submit`, `pogoro.wait`, `pogoro.follow`) and
 //!   events (retries, GPU fallbacks, setup jobs, uploads) through the
 //!   `tracing` crate, under the target `pogoro`. They never carry the API

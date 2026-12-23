@@ -27,7 +27,7 @@ pogoro = "0.4"
 | `async`      |         | `AsyncClient`, the same calls as `async fn`s on tokio |
 | `native-tls` |         | TLS from the system (OpenSSL on Linux); used instead of rustls when both are on |
 | `tracing`    |         | spans and events through the `tracing` crate |
-| `relay`      |         | relayed transfer of job inputs (`Transfer::Relay` / `Auto`); adds `rustls`, `ring` and `x25519-dalek` |
+| `relay`      |         | relayed transfer of job inputs (`Transfer::Relay` / `Auto`); adds `rustls`, `ring`, `x25519-dalek` and `curve25519-dalek` (held at 5.1 or later for RUSTSEC-2026-0620) |
 
 ```toml
 # Async only, with rustls:
@@ -304,8 +304,9 @@ job.
   until one replays the stored job. It goes on to the next key only past a
   setup job that failed, was cancelled or is gone; it stops at a setup key
   that makes a job (no earlier call waited on it; it is left running) and
-  after a setup job that is queued, running or succeeded: at most 3 setup
-  submits and 4 resends, then the first error is returned.
+  after a setup job that is queued, running (lost and preempted included)
+  or succeeded: at most 3 setup submits and 4 resends, then the first error
+  is returned.
 - The other way round, a retry that waits on a setup job (the packages were
   deleted since the job was stored, or its setup job failed) and answers
   `idempotency_key_reused` sends the body without `after`, then the body
@@ -317,10 +318,10 @@ job.
   is refused), and all are your call's own body with only `after` changed,
   so another job under a used key gets `idempotency_key_reused`. Not
   recovered: a redelivery once all three setup keys' jobs are dead fails
-  with `setup_failed` before any resend; a job stored waiting on `:2` (its
-  packages were deleted before), delivered again to another client or
-  process after `:2` succeeded; and a job that an older SDK (which passed
-  over a lost or preempted setup job) stored waiting on the next key.
+  with `setup_failed` before any resend; a job stored waiting on `:2` or
+  `:3` (packages deleted before), redelivered to another client after an
+  earlier setup key's job succeeded; and a job that an older SDK (which
+  passed over a lost or preempted setup job) stored waiting on the next key.
 - Your own key may not start with `pgr-setup:` or end with `:cpu`; such a
   submit fails with code `invalid_request` before anything is sent or
   uploaded.

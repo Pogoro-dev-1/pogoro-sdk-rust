@@ -104,8 +104,4 @@ jobs:
           tool: cargo-audit
       # Cargo.lock is not committed (a library): audit a fresh resolve.
       - run: cargo generate-lockfile
-      # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend) does not apply:
-      # the advisory states x25519-dalek's x-only multiplication is
-      # unaffected, and 4.x only builds that backend on nightly. Drop this
-      # once x25519-dalek 3 (curve25519-dalek >= 5.1) is adopted.
-      - run: cargo audit --ignore RUSTSEC-2026-0620
+      - run: cargo audit

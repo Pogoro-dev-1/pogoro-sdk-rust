@@ -41,7 +41,7 @@ native-tls = ["reqwest/native-tls"]
 tracing = ["dep:tracing"]
 # Relayed transfer of job inputs: signed relay list, TLS 1.3
 # to a pinned relay, Noise KK end-to-end encryption, chunked resumable sends.
-relay = ["dep:rustls", "dep:ring", "dep:x25519-dalek", "tokio?/rt"]
+relay = ["dep:rustls", "dep:ring", "dep:x25519-dalek", "dep:curve25519-dalek", "tokio?/rt"]
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false }
@@ -55,10 +55,13 @@ futures-core = { version = "0.3", default-features = false, optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 # Feature `relay` only. rustls and ring are the ones reqwest's `rustls` already
 # brings in; x25519-dalek is for the Noise static keys (ring's X25519 keys are
-# ephemeral only).
+# ephemeral only). curve25519-dalek is not used directly: it is named only to
+# keep it at 5.1 or later (RUSTSEC-2026-0620), which x25519-dalek 3 alone
+# (`^5.0.0`) does not.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 ring = { version = "0.17", optional = true }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"], optional = true }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets"], optional = true }
+curve25519-dalek = { version = "5.1", default-features = false, optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "time"] }

@@ -297,6 +297,138 @@ fn a_job_stored_without_its_setup_job_is_found_after_its_packages_went() {
     assert!(f.st().cancelled.is_empty());
 }
 
+/// The POSTs under `key` (every one, answered or not).
+fn posts_under(f: &Fake, key: &str) -> usize {
+    f.submits()
+        .iter()
+        .filter(|s| s.key.as_deref() == Some(key))
+        .count()
+}
+
+#[test]
+fn a_lost_or_preempted_setup_job_is_still_waited_on() {
+    // The coordinator queues a lost or preempted job again: it is not dead,
+    // so no `:2` setup job is made, and a redelivery of the job that waits
+    // on it replays that job.
+    for status in ["lost", "preempted"] {
+        for same_client in [true, false] {
+            let f = idem();
+            let a = f.client.submit(&gpu_spec().idempotency_key("K")).unwrap();
+            assert_eq!(a.setup_job, "j1");
+            f.st().status.insert("j1".into(), status.into());
+            let c = if same_client {
+                f.client.clone()
+            } else {
+                fresh(&f)
+            };
+            let b = c.submit(&other_spec().idempotency_key("K2")).unwrap();
+            assert_eq!(b.setup_job, "j1", "{status} {same_client}");
+            let again = c.submit(&gpu_spec().idempotency_key("K")).unwrap();
+            assert_eq!(
+                (again.id.as_str(), again.replayed, again.setup_job.as_str()),
+                (a.id.as_str(), true, "j1"),
+                "{status} {same_client}"
+            );
+            let keys = f.setup_keys();
+            assert!(
+                keys.iter().all(|k| !k.ends_with(":2")),
+                "{status} {same_client}: {keys:?}"
+            );
+            assert_eq!(posts_under(&f, "K"), 2, "{status} {same_client}");
+            assert!(f.st().cancelled.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_redelivery_whose_setup_job_failed_returns_its_stored_job() {
+    // A was stored waiting on setup job j1, which failed (so the coordinator
+    // cancelled A: dependency_failed). The redelivery passes j1 over for
+    // `:2`; its body after `:2` and the one without `after` are refused as
+    // reused, and the one after j1 replays A, as Python 0.5.1 does.
+    for same_client in [true, false] {
+        let f = idem();
+        let a = f.client.submit(&gpu_spec().idempotency_key("K")).unwrap();
+        assert_eq!(a.setup_job, "j1");
+        f.st().status.insert("j1".into(), "failed".into());
+        f.st().status.insert(a.id.clone(), "cancelled".into());
+        let c = if same_client {
+            f.client.clone()
+        } else {
+            fresh(&f)
+        };
+        let again = c.submit(&gpu_spec().idempotency_key("K")).unwrap();
+        assert_eq!(
+            (again.id.as_str(), again.replayed, again.setup_job.as_str()),
+            (a.id.as_str(), true, "j1"),
+            "{same_client}"
+        );
+        let keys = f.setup_keys();
+        assert!(keys.last().unwrap().ends_with(":2"), "{keys:?}");
+        // The first submit, then at most three: after `:2`, without
+        // `after`, after j1. Only A was made under K.
+        assert_eq!(posts_under(&f, "K"), 4, "{same_client}");
+        assert_eq!(gpu_posts(&f).len(), 1, "{same_client}");
+        assert!(f.st().cancelled.is_empty());
+        // Another job under K is still refused.
+        let e = c.submit(&other_spec().idempotency_key("K")).unwrap_err();
+        assert!(e.idempotency_key_reused(), "{same_client}: {e:?}");
+    }
+}
+
+#[test]
+fn a_job_stored_waiting_on_the_second_setup_key_is_found_on_a_fresh_client() {
+    // j1 succeeded but its packages went, so K's job waits on `:2` (j3).
+    // j3 stored them. A redelivery to another process sends the body
+    // without `after` (refused), then the one after j1 (refused; j1 ended,
+    // so on to `:2`), then the one after j3, which replays K's job.
+    let f = idem();
+    f.client.submit(&gpu_spec().idempotency_key("k1")).unwrap();
+    let a = fresh(&f).submit(&gpu_spec().idempotency_key("K")).unwrap();
+    assert_eq!(a.setup_job, "j3");
+    install(&f);
+    let made = f.posts().len();
+    let again = fresh(&f).submit(&gpu_spec().idempotency_key("K")).unwrap();
+    assert_eq!(
+        (again.id.as_str(), again.replayed, again.setup_job.as_str()),
+        (a.id.as_str(), true, "j3")
+    );
+    assert_eq!(f.posts().len(), made, "nothing made");
+    assert!(f.st().cancelled.is_empty());
+}
+
+#[test]
+fn the_resend_walks_every_dead_setup_key_once_and_makes_nothing() {
+    // K names B's job, which waits on j1. j1 failed, then `:2` (j3) failed,
+    // and `:3` (j5) installed the packages. A's body under K is refused at
+    // every step: without `after`, then after each setup key's job, dead
+    // ones included. Three setup POSTs (all replays), three resends, and
+    // the first error.
+    let f = idem();
+    let b = f.client.submit(&other_spec().idempotency_key("K")).unwrap();
+    assert_eq!((b.id.as_str(), b.setup_job.as_str()), ("j2", "j1"));
+    f.st().status.insert("j1".into(), "failed".into());
+    let x = fresh(&f).submit(&gpu_spec().idempotency_key("x")).unwrap();
+    assert_eq!(x.setup_job, "j3");
+    f.st().status.insert("j3".into(), "failed".into());
+    let y = fresh(&f).submit(&gpu_spec().idempotency_key("y")).unwrap();
+    assert_eq!(y.setup_job, "j5");
+    install(&f);
+    let (made, setups, under_k) = (f.posts().len(), f.setup_keys().len(), posts_under(&f, "K"));
+    let e = fresh(&f)
+        .submit(&gpu_spec().idempotency_key("K"))
+        .unwrap_err();
+    assert!(e.idempotency_key_reused(), "{e:?}");
+    assert_eq!(f.posts().len(), made, "nothing made");
+    assert_eq!(f.setup_keys().len() - setups, 3);
+    assert_eq!(
+        posts_under(&f, "K") - under_k,
+        4,
+        "the submit and 3 resends"
+    );
+    assert!(f.st().cancelled.is_empty());
+}
+
 #[test]
 fn another_job_under_a_used_key_is_refused_never_answered_with_the_first() {
     let reused = |r: pogoro::Result<pogoro::Job>, what: &str| {

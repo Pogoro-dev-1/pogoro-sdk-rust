@@ -253,8 +253,7 @@ pub(crate) struct Core<T> {
 pub(crate) enum Slot {
     /// Being looked up by another call (lookup `n`): wait for it.
     Pending(u64),
-    /// Its id, and the setup jobs passed over on the way that succeeded but
-    /// whose packages were deleted ([`Ready::skipped`]).
+    /// Its id, and the setup jobs passed over on the way ([`Ready::skipped`]).
     Ready(String, Vec<String>),
     /// Lookup `n` failed with this error: the calls that waited on it get
     /// it; a later call looks up again.
@@ -264,7 +263,8 @@ pub(crate) enum Slot {
 /// What a setup job is to a GPU job that would wait on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetupUse {
-    /// Queued, running, or succeeded with its packages stored.
+    /// Queued or running (lost and preempted included: the coordinator
+    /// queues those again), or succeeded with its packages stored.
     Live,
     /// Failed, cancelled or gone.
     Dead,
@@ -283,9 +283,12 @@ pub(crate) struct Ready {
     /// The packages the body installs, when it has any: to find the setup
     /// job a job stored under this key waits on.
     pkgs: Option<Pkgs>,
-    /// Setup jobs for these packages passed over because they succeeded but
-    /// their packages were deleted since: a job stored under this key may
-    /// still wait on one of them (see [`Core::resend_after_setup`]).
+    /// Setup jobs for these packages passed over on the way to `setup`
+    /// (their keys, `pgr-setup:<sha256>` and `:2`, all have records): they
+    /// failed, were cancelled or are gone, or they succeeded but their
+    /// packages were deleted since. A job stored under this key may still
+    /// wait on one of them, sent before it ended (see
+    /// [`Core::resend_after_setup`]).
     skipped: Vec<String>,
 }
 
@@ -908,8 +911,8 @@ impl<T: Transport> Core<T> {
     /// Submit the setup job under `key`, then `{key}:2` and `{key}:3` while
     /// the job each one names is no use ([`Core::setup_use`]): it failed,
     /// was cancelled or is gone, or it succeeded but the packages it stored
-    /// were deleted since. Its id and those of the ones passed over that
-    /// succeeded, or `setup_failed` naming the last one.
+    /// were deleted since. Its id and those of the ones passed over, or
+    /// `setup_failed` naming the last one.
     async fn resolve_setup(
         &self,
         p: &Pkgs,
@@ -937,9 +940,10 @@ impl<T: Transport> Core<T> {
                 );
                 return Ok((j.id, skipped));
             }
-            if state == SetupUse::Emptied {
-                skipped.push(j.id.clone());
-            }
+            // A job stored under the caller's key may wait on this one, sent
+            // before it ended or lost its packages: the reused-key resend
+            // tries it.
+            skipped.push(j.id.clone());
             event!(warn, setup_job = %j.id, "the setup job for these packages is no use (it failed, was cancelled, or its packages are gone); trying the next key");
             last = j.id;
         }
@@ -956,10 +960,11 @@ impl<T: Transport> Core<T> {
     /// cancelled or is gone (404), nor, with `stored` (the packages it
     /// installs, found missing before this lookup), when it succeeded but
     /// they are not stored (deleted since): a GPU job sent after it would
-    /// find no packages. A new job's own answer says; a replayed or
-    /// remembered one is read again. A read (of the job, or of the packages)
-    /// that still fails after its retries is returned as it is, never taken
-    /// for dead.
+    /// find no packages. Lost and preempted are of use: the coordinator
+    /// queues those jobs again ([`setup_ended`]). A new job's own answer
+    /// says; a replayed or remembered one is read again. A read (of the job,
+    /// or of the packages) that still fails after its retries is returned as
+    /// it is, never taken for dead.
     async fn setup_use(
         &self,
         id: &str,
@@ -976,7 +981,7 @@ impl<T: Transport> Core<T> {
             },
         };
         if !job.succeeded() {
-            return Ok(if job.done() {
+            return Ok(if setup_ended(&job) {
                 SetupUse::Dead
             } else {
                 SetupUse::Live
@@ -993,44 +998,6 @@ impl<T: Transport> Core<T> {
         }
         event!(warn, setup_job = %id, "the setup job succeeded, but the packages it stored are gone");
         Ok(SetupUse::Emptied)
-    }
-
-    /// The setup job a job stored under this key may wait on, for
-    /// [`Core::resend_after_setup`]: this client's, else a replay of the
-    /// setup key (then `:2`, `:3` past dead ones). None when there is none:
-    /// a setup key that was not stored makes a new setup job, which is left
-    /// to run (its output is the package cache).
-    ///
-    /// A failed request (past its retries) is returned as the error: the
-    /// job may still be stored, so it is not taken for "none".
-    async fn find_setup(&self, p: &Pkgs) -> Result<Option<String>> {
-        let (body, key) = setup_request(p)?;
-        if let Some(Slot::Ready(id, _)) = self.lock_setups().get(&key) {
-            return Ok(Some(id.clone()));
-        }
-        for n in 1..=SETUP_KEYS {
-            let k = if n == 1 {
-                key.clone()
-            } else {
-                format!("{key}:{n}")
-            };
-            let j = match self
-                .post_job(body.clone(), String::new(), &k, String::new())
-                .await
-            {
-                Ok(j) => j,
-                Err(e) if e.idempotency_key_reused() => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            if !j.replayed {
-                event!(warn, setup_job = %j.id, "no setup job was stored for these packages; the one just made is left to run");
-                return Ok(None);
-            }
-            if self.setup_use(&j.id, true, None, None).await? == SetupUse::Live {
-                return Ok(Some(j.id));
-            }
-        }
-        Ok(None)
     }
 
     /// The body's `project_id`, else your account's default project.
@@ -1185,54 +1152,117 @@ impl<T: Transport> Core<T> {
 
     /// A GPU submit answered `idempotency_key_reused`: an earlier call with
     /// the key may have stored this job as the packages stood then, so the
-    /// other form of its body is sent, which can only replay the stored job
-    /// or be refused as reused again (a key with a record makes no new job):
+    /// other forms of its body are sent (the caller's own body with only
+    /// `after` changed), each of which can only replay the stored job or be
+    /// refused as reused again: the key has a record, so it makes no new job.
     /// - Sent waiting on a setup job (`after`): the same body without it,
-    ///   for a job sent when the packages were stored.
+    ///   for a job sent when the packages were stored; then after each setup
+    ///   job passed over on the way ([`Ready::skipped`]: dead, or emptied of
+    ///   its packages), for a job sent before that one ended. At most
+    ///   [`SETUP_KEYS`] POSTs.
     /// - Sent without one (the packages are stored): the body that waits on
-    ///   the setup job an earlier call waited on ([`Core::find_setup`]),
-    ///   which has finished since. The API has no lookup by key, so finding
-    ///   it submits the setup job: if none was stored under its key, that
-    ///   makes one, left to run.
+    ///   each setup job an earlier call may have waited on
+    ///   ([`Core::resend_after_stored_setups`]).
     ///
     /// `reused` (the first error) is returned when there is nothing to send,
-    /// or what is sent is refused as reused too; a request that fails on the
-    /// way returns its own error.
+    /// or all that is sent is refused as reused too; a request that fails on
+    /// the way returns its own error.
     async fn resend_after_setup(&self, gpu: &Ready, key: &str, reused: Error) -> Result<Job> {
         let Some(p) = gpu.pkgs.as_ref() else {
             return Err(reused);
         };
-        if !gpu.setup.is_empty() {
-            // Without `after`, then after each setup job passed over because
-            // its packages were deleted (a job stored while it was live).
-            let mut tries = vec![String::new()];
-            tries.extend(gpu.skipped.iter().cloned());
-            for setup in tries {
-                let after = Some(setup.as_str()).filter(|s| !s.is_empty());
-                let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, after)?;
-                match self.post_job(body, setup.clone(), key, String::new()).await {
-                    Err(again) if again.idempotency_key_reused() => continue,
-                    other => {
-                        if other.is_ok() {
-                            event!(info, setup_job = %setup, "the key names this job, as an earlier call stored it");
-                        }
-                        return other;
-                    }
-                }
-            }
-            return Err(reused);
+        if gpu.setup.is_empty() {
+            return match self.resend_after_stored_setups(p, key).await? {
+                Some(j) => Ok(j),
+                None => Err(reused),
+            };
         }
-        let Some(id) = self.find_setup(p).await? else {
-            return Err(reused);
+        let tries = std::iter::once(None).chain(gpu.skipped.iter().map(|s| Some(s.as_str())));
+        for after in tries.take(SETUP_KEYS as usize) {
+            if let Some(j) = self.resend_after(p, key, after).await? {
+                return Ok(j);
+            }
+        }
+        Err(reused)
+    }
+
+    /// For [`Core::resend_after_setup`], a body sent with no setup job: the
+    /// body after this client's setup job for the packages, then after the
+    /// one each setup key replays, `pgr-setup:<sha256>`, `:2`, `:3`, a dead
+    /// one included (the earlier call may have sent its job before it
+    /// ended). The API has no lookup by key, so finding each one submits
+    /// the setup job's own body under its key. The walk ends at a key that
+    /// makes a job (no earlier call can have waited on it; it is left to
+    /// run, its output is the package cache), and after a setup job that is
+    /// queued or running (lost and preempted included): no SDK sends `:n+1`
+    /// while `:n` is.
+    ///
+    /// At most [`SETUP_KEYS`] setup POSTs, as many status reads, and one
+    /// POST under `key` per distinct setup job found (so at most
+    /// `SETUP_KEYS + 1`, with this client's own). A failed request (past its
+    /// retries) is returned as the error: the job may still be stored, so
+    /// it is not taken for "none".
+    async fn resend_after_stored_setups(&self, p: &Pkgs, key: &str) -> Result<Option<Job>> {
+        let (body, setup_key) = setup_request(p)?;
+        let mut tried: Vec<String> = Vec::new();
+        let mine = match self.lock_setups().get(&setup_key) {
+            Some(Slot::Ready(id, _)) => Some(id.clone()),
+            _ => None,
         };
-        let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, Some(&id))?;
-        match self.post_job(body, id.clone(), key, String::new()).await {
-            Err(again) if again.idempotency_key_reused() => Err(reused),
-            other => {
-                if other.is_ok() {
-                    event!(info, setup_job = %id, "the key names this job, stored waiting on its setup job");
+        if let Some(id) = mine {
+            if let Some(j) = self.resend_after(p, key, Some(&id)).await? {
+                return Ok(Some(j));
+            }
+            tried.push(id);
+        }
+        for n in 1..=SETUP_KEYS {
+            let k = if n == 1 {
+                setup_key.clone()
+            } else {
+                format!("{setup_key}:{n}")
+            };
+            let j = match self
+                .post_job(body.clone(), String::new(), &k, String::new())
+                .await
+            {
+                Ok(j) => j,
+                Err(e) if e.idempotency_key_reused() => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if !j.replayed {
+                event!(warn, setup_job = %j.id, "no setup job was stored for these packages; the one just made is left to run");
+                return Ok(None);
+            }
+            if !tried.contains(&j.id) {
+                if let Some(found) = self.resend_after(p, key, Some(&j.id)).await? {
+                    return Ok(Some(found));
                 }
-                other
+                tried.push(j.id.clone());
+            }
+            let ended = match self.get(&j.id).await {
+                Ok(now) => now.succeeded() || setup_ended(&now),
+                Err(e) if e.status == 404 => true,
+                Err(e) => return Err(e),
+            };
+            if !ended {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The caller's body with `after` set to `setup` (or none), under `key`,
+    /// whose record is known: the stored job's replay, or None when it is
+    /// refused as reused too.
+    async fn resend_after(&self, p: &Pkgs, key: &str, setup: Option<&str>) -> Result<Option<Job>> {
+        let body = gpu_setup::add_packages(&p.base, &p.ps, &p.project, setup)?;
+        let id = setup.unwrap_or_default().to_string();
+        match self.post_job(body, id.clone(), key, String::new()).await {
+            Err(again) if again.idempotency_key_reused() => Ok(None),
+            Err(e) => Err(e),
+            Ok(j) => {
+                event!(info, setup_job = %id, "the key names this job, as an earlier call stored it");
+                Ok(Some(j))
             }
         }
     }
@@ -2585,6 +2615,14 @@ fn transient(e: &Error) -> bool {
         || e.code == "decode"
         || (e.status == 429 && !NO_RETRY_CODES.contains(&e.code.as_str()))
         || e.status >= 500
+}
+
+/// Whether a setup job ended without its packages: failed or cancelled.
+/// Lost and preempted are not ([`crate::TERMINAL_STATUSES`] has them for a
+/// wait): the coordinator queues those jobs again, so a GPU job waiting on
+/// one still runs once it succeeds.
+fn setup_ended(job: &Job) -> bool {
+    matches!(job.status.as_str(), "failed" | "cancelled")
 }
 
 /// The setup job's body for `p`, in canonical JSON (keys sorted at every

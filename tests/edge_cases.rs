@@ -1285,10 +1285,11 @@ fn a_failed_setup_lookup_during_the_resend_returns_its_own_error() {
 }
 
 #[test]
-fn a_job_stored_waiting_on_a_dead_setup_job_is_not_replaced() {
+fn a_job_stored_waiting_on_a_dead_setup_job_is_found() {
     // K's job waits on setup job j1, which then failed; another call made
     // `:2` (j3) and installed the packages. K's redelivery sends the body
-    // that waits on j3, which is not K's: the reuse error is returned and
+    // that waits on nothing, then the one after j1 (dead, but K's job was
+    // sent before it died), which replays K's job; nothing else is made and
     // nothing is cancelled.
     let f = Fake::new();
     f.st().idem = true;
@@ -1314,11 +1315,22 @@ fn a_job_stored_waiting_on_a_dead_setup_job_is_not_replaced() {
                 .insert(o["artifact"].as_str().unwrap().to_string(), 206);
         }
     }
+    let made = f.posts().len();
+    let again = fresh(&f).submit(&gpu_spec().idempotency_key("K")).unwrap();
+    assert_eq!((again.id.as_str(), again.replayed), (m.id.as_str(), true));
+    assert_eq!(again.setup_job, "j1");
+    assert_eq!(f.posts().len(), made, "no job made");
+    assert!(f.st().cancelled.is_empty(), "{:?}", f.st().cancelled);
+    // Another job under K is still refused.
     let e = fresh(&f)
-        .submit(&gpu_spec().idempotency_key("K"))
+        .submit(
+            &JobSpec::shell("python third.py")
+                .gpu(Gpu::Small)
+                .packages(["onnxruntime"])
+                .idempotency_key("K"),
+        )
         .unwrap_err();
     assert!(e.idempotency_key_reused(), "{e}");
-    assert!(f.st().cancelled.is_empty(), "{:?}", f.st().cancelled);
 }
 
 #[test]

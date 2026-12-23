@@ -288,30 +288,35 @@ job.
   is one that succeeded but whose packages are no longer stored (deleted
   since): the next key (`pgr-setup:<sha256>:2`, then `:3`) is tried. When
   all three are dead the submit fails with code `setup_failed`
-  (`pogoro::SETUP_FAILED`), `details.setup_job` naming the last one. A setup
-  job's status, or a package file, that cannot be read is returned as the
-  error.
+  (`pogoro::SETUP_FAILED`), `details.setup_job` naming the last one. A lost
+  or preempted setup job is still waited on: the coordinator queues it
+  again. A setup job's status, or a package file, that cannot be read is
+  returned as the error.
 - Whether the packages are stored is read from storage. Only a 404, or a 403
   whose S3 code is `NoSuchKey`, means they are not; a read that fails for a
   passing reason (no answer, 429, a 5xx) is tried again, then returned as
   the error.
 - A retry with your own key after the setup job has finished sends a body
   without `after`, since the packages are ready. When that answers
-  `idempotency_key_reused`, the client sends the setup job's key again to
-  learn its id (the API has no lookup by key) and sends the body that waits
-  on it, which replays the stored job. If no setup job existed under that
-  key, that request makes one, which is left running, and the first error is
-  returned.
+  `idempotency_key_reused`, the client sends each setup key again
+  (`pgr-setup:<sha256>`, `:2`, `:3`) to learn its job's id (the API has no
+  lookup by key) and sends the body that waits on it, a dead one included,
+  until one replays the stored job. It stops at a setup key that makes a
+  job (no earlier call waited on it; it is left running) and after a setup
+  job that is still queued or running: at most 3 setup submits and 4
+  resends, then the first error is returned.
 - The other way round, a retry that waits on a setup job (the packages were
-  deleted since the job was stored) and answers `idempotency_key_reused`
-  sends the body without `after`, which replays the stored job; if that is
-  refused too, the body after each setup job passed over because its
-  packages were deleted (a job stored waiting on one). None of these
+  deleted since the job was stored, or its setup job failed) and answers
+  `idempotency_key_reused` sends the body without `after`, then the body
+  after each setup job passed over on the way (failed, cancelled, gone, or
+  emptied of its packages): at most 3 resends. So a redelivery whose setup
+  job failed returns its stored job (cancelled by the coordinator with
+  `failure_reason` `dependency_failed`) instead of the error. None of these
   resends can make a job under your key (a key with a record only replays or
-  is refused), and all are built from the call's own spec, so another job
-  under a used key gets `idempotency_key_reused`. Not recovered: a job
-  stored waiting on `:2` (its packages were deleted before), delivered
-  again to another client or process after `:2` finished.
+  is refused), and all are your call's own body with only `after` changed,
+  so another job under a used key gets `idempotency_key_reused`. Not
+  recovered: a redelivery once all three setup keys' jobs are dead fails
+  with `setup_failed` before any resend.
 - Your own key may not start with `pgr-setup:` or end with `:cpu`; such a
   submit fails with code `invalid_request` before anything is sent or
   uploaded.
